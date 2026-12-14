@@ -1,25 +1,24 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-from cleep.libs.tests import session
-import unittest
 import logging
-import sys
+import unittest
+from unittest.mock import MagicMock, Mock, patch
 
-sys.path.append("../")
-from backend.audioplayer import Audioplayer
-from backend.audioplayer import Gst
-from backend.audioplayerplaybackupdateevent import AudioplayerPlaybackUpdateEvent
 from cleep.exception import (
+    CommandError,
+    CommandInfo,
     InvalidParameter,
     MissingParameter,
-    CommandError,
     Unauthorized,
-    CommandInfo,
 )
-from unittest.mock import Mock, patch, MagicMock
+from cleep.libs.tests import session
 from cleep.libs.tests.common import get_log_level
 
+from backend.audioplayer import Audioplayer, Gst
+from backend.audioplayerplaybackupdateevent import AudioplayerPlaybackUpdateEvent
+
 LOG_LEVEL = get_log_level()
+
 
 class GstreamerMsg:
     pass
@@ -33,7 +32,7 @@ class TestAudioplayer(unittest.TestCase):
     def setUp(self):
         logging.basicConfig(
             level=LOG_LEVEL,
-            format=u"%(asctime)s %(name)s:%(lineno)d %(levelname)s : %(message)s",
+            format="%(asctime)s %(name)s:%(lineno)d %(levelname)s : %(message)s",
         )
         self.session = session.TestSession(self)
 
@@ -284,15 +283,9 @@ class TestAudioplayer(unittest.TestCase):
 
         self.module._Audioplayer__process_players_messages()
 
-        self.module._Audioplayer__process_gstreamer_message.assert_any_call(
-            "uuid1", session.AnyArg(), "msg1"
-        )
-        self.module._Audioplayer__process_gstreamer_message.assert_any_call(
-            "uuid1", session.AnyArg(), "msg2"
-        )
-        self.module._Audioplayer__process_gstreamer_message.assert_any_call(
-            "uuid2", session.AnyArg(), "msg3"
-        )
+        self.module._Audioplayer__process_gstreamer_message.assert_any_call("uuid1", session.AnyArg(), "msg1")
+        self.module._Audioplayer__process_gstreamer_message.assert_any_call("uuid1", session.AnyArg(), "msg2")
+        self.module._Audioplayer__process_gstreamer_message.assert_any_call("uuid2", session.AnyArg(), "msg3")
 
     def test__process_players_messages_no_player(self):
         self.init()
@@ -321,15 +314,22 @@ class TestAudioplayer(unittest.TestCase):
 
         self.module._Audioplayer__process_players_messages()
 
-        self.module.logger.exception.assert_called_with(
-            'Error processing player "%s" messages', "uuid1"
-        )
+        self.module.logger.exception.assert_called_with('Error processing player "%s" messages', "uuid1")
 
     def test__process_gstreamer_message_eos(self):
         self.init()
         msg = GstreamerMsg()
         msg.type = Gst.MessageType.EOS
         player = Mock()
+        playbin = Mock()
+        self.module.players = {
+            "the-uuid": {
+                "uuid": "the-uuid",
+                "player": playbin,
+                "playlist": {"tracks": [], "index": 0, "metadata": None, "duration": None},
+                "internal": {"to_destroy": False, "tags_sent": False, "crossfade": None},
+            }
+        }
         self.module._Audioplayer__play_next_track = Mock()
         self.module._Audioplayer__send_playback_event = Mock()
 
@@ -337,9 +337,7 @@ class TestAudioplayer(unittest.TestCase):
 
         player.set_state.assert_called_with(Gst.State.NULL)
         self.module._Audioplayer__play_next_track.assert_called_with("the-uuid")
-        self.module._Audioplayer__send_playback_event.assert_called_with(
-            "the-uuid", player
-        )
+        self.module._Audioplayer__send_playback_event.assert_called_with("the-uuid", playbin, force=True)
 
     def test__process_gstreamer_message_state_changed(self):
         self.init()
@@ -353,9 +351,7 @@ class TestAudioplayer(unittest.TestCase):
 
         player.set_state.assert_not_called()
         self.module._Audioplayer__play_next_track.assert_not_called()
-        self.module._Audioplayer__send_playback_event.assert_called_with(
-            "the-uuid", player
-        )
+        self.module._Audioplayer__send_playback_event.assert_called_with("the-uuid", player)
 
     def test__process_gstreamer_message_error(self):
         self.init()
@@ -371,9 +367,7 @@ class TestAudioplayer(unittest.TestCase):
         player.set_state.assert_called_with(Gst.State.NULL)
         msg.parse_error.assert_called()
         self.module._Audioplayer__play_next_track.assert_not_called()
-        self.module._Audioplayer__send_playback_event.assert_called_with(
-            "the-uuid", player
-        )
+        self.module._Audioplayer__send_playback_event.assert_called_with("the-uuid", player, force=True)
 
     def test__process_gstreamer_message_tag_with_metadata_complete(self):
         self.init()
@@ -461,7 +455,7 @@ class TestAudioplayer(unittest.TestCase):
 
         player.set_state.assert_not_called()
         self.module._Audioplayer__play_next_track.assert_not_called()
-        self.module._Audioplayer__send_playback_event.assert_called()
+        self.module._Audioplayer__send_playback_event.assert_called_with("the-uuid", player, force=True)
 
     def test__send_playback_event(self):
         self.init()
@@ -489,9 +483,7 @@ class TestAudioplayer(unittest.TestCase):
 
         self.module._Audioplayer__send_playback_event("the-uuid", player)
 
-        self.assertEqual(
-            self.module.players["the-uuid"]["internal"]["last_state"], Gst.State.PAUSED
-        )
+        self.assertEqual(self.module.players["the-uuid"]["internal"]["last_state"], Gst.State.PAUSED)
         self.session.assert_event_called_with(
             "audioplayer.playback.update",
             {
@@ -530,9 +522,7 @@ class TestAudioplayer(unittest.TestCase):
 
         self.module._Audioplayer__send_playback_event("the-uuid", player)
 
-        self.assertEqual(
-            self.module.players["the-uuid"]["internal"]["last_state"], Gst.State.PAUSED
-        )
+        self.assertEqual(self.module.players["the-uuid"]["internal"]["last_state"], Gst.State.PAUSED)
         self.session.assert_event_called_with(
             "audioplayer.playback.update",
             {
@@ -564,12 +554,8 @@ class TestAudioplayer(unittest.TestCase):
 
         self.module._Audioplayer__send_playback_event("the-uuid", player)
 
-        self.assertEqual(
-            self.module.players["the-uuid"]["internal"]["last_state"], Gst.State.PAUSED
-        )
-        self.assertEqual(
-            self.session.event_call_count("audioplayer.playback.update"), 0
-        )
+        self.assertEqual(self.module.players["the-uuid"]["internal"]["last_state"], Gst.State.PAUSED)
+        self.assertEqual(self.session.event_call_count("audioplayer.playback.update"), 0)
 
     def test__send_playback_event_same_state_but_forced(self):
         self.init()
@@ -598,12 +584,8 @@ class TestAudioplayer(unittest.TestCase):
 
         self.module._Audioplayer__send_playback_event("the-uuid", player, force=True)
 
-        self.assertEqual(
-            self.module.players["the-uuid"]["internal"]["last_state"], Gst.State.PAUSED
-        )
-        self.assertEqual(
-            self.session.event_call_count("audioplayer.playback.update"), 1
-        )
+        self.assertEqual(self.module.players["the-uuid"]["internal"]["last_state"], Gst.State.PAUSED)
+        self.assertEqual(self.session.event_call_count("audioplayer.playback.update"), 1)
 
     def test__send_playback_event_ready_state(self):
         self.init()
@@ -624,12 +606,8 @@ class TestAudioplayer(unittest.TestCase):
 
         self.module._Audioplayer__send_playback_event("the-uuid", player)
 
-        self.assertEqual(
-            self.module.players["the-uuid"]["internal"]["last_state"], Gst.State.PAUSED
-        )
-        self.assertEqual(
-            self.session.event_call_count("audioplayer.playback.update"), 0
-        )
+        self.assertEqual(self.module.players["the-uuid"]["internal"]["last_state"], Gst.State.PAUSED)
+        self.assertEqual(self.session.event_call_count("audioplayer.playback.update"), 0)
 
     def test__get_playback_info(self):
         self.init()
@@ -797,6 +775,20 @@ class TestAudioplayer(unittest.TestCase):
             },
         )
 
+    def test__get_audio_metadata_title_without_bitrate_is_complete(self):
+        self.init()
+        tags = Mock()
+        tags.to_string.return_value = "all-tags"
+        tags.nth_tag_name.side_effect = ["title"]
+        tags.get_string.side_effect = [(True, "Song")]
+        tags.n_tags.return_value = 1
+
+        complete, metadata = self.module._Audioplayer__get_audio_metadata(tags)
+
+        self.assertTrue(complete)
+        self.assertEqual(metadata["title"], "Song")
+        self.assertIsNone(metadata["bitrateavg"])
+
     @patch("backend.audioplayer.magic.from_file")
     def test__get_file_audio_format(self, mock_from_file):
         self.init()
@@ -851,11 +843,9 @@ class TestAudioplayer(unittest.TestCase):
                 result.scheme = "dummy"
                 url_parse_mock.return_value = result
 
-                with self.assertRaises(Exception) as cm:
+                with self.assertRaises(InvalidParameter) as cm:
                     self.assertFalse(self.module._is_filepath("/dummy/resource"))
-                self.assertEqual(
-                    str(cm.exception), "Resource is invalid (file may not exist)"
-                )
+                self.assertEqual(str(cm.exception), "Resource is invalid (file may not exist)")
 
     def test_make_track(self):
         self.init()
@@ -893,9 +883,7 @@ class TestAudioplayer(unittest.TestCase):
 
             self.module.add_track("the-uuid", "/dummy/resource", "audio/mpeg")
 
-            self.assertDictEqual(
-                self.module.players["the-uuid"]["playlist"]["tracks"][-1], track
-            )
+            self.assertDictEqual(self.module.players["the-uuid"]["playlist"]["tracks"][-1], track)
 
     def test_add_track_playlist_limit_reached(self):
         self.init()
@@ -918,18 +906,11 @@ class TestAudioplayer(unittest.TestCase):
         with patch("backend.audioplayer.os.path.exists") as exists_mock:
             exists_mock.return_value = True
 
-            self.assertTrue(
-                self.module.add_track("the-uuid", "/dummy/resource", "audio/mpeg")
-            )
-            self.assertTrue(
-                self.module.add_track("the-uuid", "/dummy/resource", "audio/mpeg")
-            )
-            self.assertTrue(
-                self.module.add_track("the-uuid", "/dummy/resource", "audio/mpeg")
-            )
-            self.assertFalse(
-                self.module.add_track("the-uuid", "/dummy/resource", "audio/mpeg")
-            )
+            # Already 1 track → 2 more to reach max 3, then reject
+            self.assertTrue(self.module.add_track("the-uuid", "/dummy/resource", "audio/mpeg"))
+            self.assertTrue(self.module.add_track("the-uuid", "/dummy/resource", "audio/mpeg"))
+            self.assertFalse(self.module.add_track("the-uuid", "/dummy/resource", "audio/mpeg"))
+            self.assertEqual(len(self.module.players["the-uuid"]["playlist"]["tracks"]), 3)
 
     def test_add_track_exception(self):
         self.init()
@@ -956,15 +937,11 @@ class TestAudioplayer(unittest.TestCase):
 
                 with self.assertRaises(MissingParameter) as cm:
                     self.module.add_track("the-uuid", "/dummy/resource/url")
-                self.assertEqual(
-                    str(cm.exception), "Url resource must have audio_format specified"
-                )
+                self.assertEqual(str(cm.exception), "Url resource must have audio_format specified")
 
                 with self.assertRaises(Exception) as cm:
                     self.module.add_track("the-uuid", "/dummy/resource", "audio/dummy")
-                self.assertEqual(
-                    str(cm.exception), 'Audio format "audio/dummy" is not supported'
-                )
+                self.assertEqual(str(cm.exception), 'Audio format "audio/dummy" is not supported')
 
     def test_add_tracks(self):
         self.init()
@@ -1010,9 +987,7 @@ class TestAudioplayer(unittest.TestCase):
 
         with self.assertRaises(CommandInfo) as cm:
             self.module.add_tracks("the-uuid", [track, track, track, track])
-        self.assertEqual(
-            str(cm.exception), "All tracks were not added (playlist limit reached)"
-        )
+        self.assertEqual(str(cm.exception), "All tracks were not added (playlist limit reached)")
 
     def test_remove_track_middle(self):
         self.init()
@@ -1035,13 +1010,9 @@ class TestAudioplayer(unittest.TestCase):
         }
 
         self.module.remove_track("the-uuid", 1)
-        logging.debug(
-            "Playlist tracks:%s" % self.module.players["the-uuid"]["playlist"]["tracks"]
-        )
+        logging.debug("Playlist tracks:%s" % self.module.players["the-uuid"]["playlist"]["tracks"])
 
-        self.assertListEqual(
-            self.module.players["the-uuid"]["playlist"]["tracks"], [track1, track3]
-        )
+        self.assertListEqual(self.module.players["the-uuid"]["playlist"]["tracks"], [track1, track3])
 
     def test_remove_track_last(self):
         self.init()
@@ -1064,13 +1035,9 @@ class TestAudioplayer(unittest.TestCase):
         }
 
         self.module.remove_track("the-uuid", 2)
-        logging.debug(
-            "Playlist tracks:%s" % self.module.players["the-uuid"]["playlist"]["tracks"]
-        )
+        logging.debug("Playlist tracks:%s" % self.module.players["the-uuid"]["playlist"]["tracks"])
 
-        self.assertListEqual(
-            self.module.players["the-uuid"]["playlist"]["tracks"], [track1, track2]
-        )
+        self.assertListEqual(self.module.players["the-uuid"]["playlist"]["tracks"], [track1, track2])
 
     def test_remove_track_first(self):
         self.init()
@@ -1093,13 +1060,11 @@ class TestAudioplayer(unittest.TestCase):
         }
 
         self.module.remove_track("the-uuid", 0)
-        logging.debug(
-            "Playlist tracks:%s" % self.module.players["the-uuid"]["playlist"]["tracks"]
-        )
+        logging.debug("Playlist tracks:%s" % self.module.players["the-uuid"]["playlist"]["tracks"])
 
-        self.assertListEqual(
-            self.module.players["the-uuid"]["playlist"]["tracks"], [track2, track3]
-        )
+        self.assertListEqual(self.module.players["the-uuid"]["playlist"]["tracks"], [track2, track3])
+        # Current track was index 1 (track2); after removing earlier track it stays track2 at 0
+        self.assertEqual(self.module.players["the-uuid"]["playlist"]["index"], 0)
 
     def test_remove_track_exception(self):
         self.init()
@@ -1195,9 +1160,7 @@ class TestAudioplayer(unittest.TestCase):
                 "last_state": None,
             },
         }
-        self.module._Audioplayer__play_track = Mock(
-            side_effect=Exception("Test exception")
-        )
+        self.module._Audioplayer__play_track = Mock(side_effect=Exception("Test exception"))
         self.module._Audioplayer__destroy_player = Mock()
         self.module._Audioplayer__create_player = Mock(return_value=player_data)
 
@@ -1220,9 +1183,7 @@ class TestAudioplayer(unittest.TestCase):
         is_filepath_mock.return_value = True
         playbin = Mock()
         track = self.module._make_track("/resource/dummy", "audio/mpeg")
-        self.module._Audioplayer__get_file_audio_format = Mock(
-            return_value="audio/mpeg"
-        )
+        self.module._Audioplayer__get_file_audio_format = Mock(return_value="audio/mpeg")
         self.module._Audioplayer__resource_to_uri = Mock(return_value="file:///resource/dummy")
         self.module.players = {
             "the-uuid": {
@@ -1247,9 +1208,7 @@ class TestAudioplayer(unittest.TestCase):
 
         self.module._Audioplayer__play_track(track, "the-uuid")
 
-        self.module._Audioplayer__get_file_audio_format.assert_called_with(
-            "/resource/dummy"
-        )
+        self.module._Audioplayer__get_file_audio_format.assert_called_with("/resource/dummy")
         playbin.set_property.assert_any_call("uri", "file:///resource/dummy")
         playbin.set_property.assert_any_call("volume", 0.5)
         playbin.set_state.assert_any_call(Gst.State.PLAYING)
@@ -1295,9 +1254,7 @@ class TestAudioplayer(unittest.TestCase):
         is_filepath_mock.return_value = True
         playbin = Mock()
         track = self.module._make_track("/resource/dummy", "audio/mpeg")
-        self.module._Audioplayer__get_file_audio_format = Mock(
-            return_value="audio/mpeg"
-        )
+        self.module._Audioplayer__get_file_audio_format = Mock(return_value="audio/mpeg")
         self.module._Audioplayer__resource_to_uri = Mock(return_value="file:///resource/dummy")
         self.module.players = {
             "the-uuid": {
@@ -1359,9 +1316,7 @@ class TestAudioplayer(unittest.TestCase):
         playbin = Mock()
         playbin.set_property.side_effect = Exception("Test exception")
         track = self.module._make_track("/resource/dummy", "audio/mpeg")
-        self.module._Audioplayer__get_file_audio_format = Mock(
-            return_value="audio/mpeg"
-        )
+        self.module._Audioplayer__get_file_audio_format = Mock(return_value="audio/mpeg")
         self.module._Audioplayer__resource_to_uri = Mock(return_value="file:///resource/dummy")
         self.module.players = {
             "the-uuid": {
@@ -1655,9 +1610,7 @@ class TestAudioplayer(unittest.TestCase):
 
         result = self.module.pause_playback("the-uuid", force_play=True)
 
-        self.module._Audioplayer__recreate_playback.assert_called_with(
-            "the-uuid", playing=True
-        )
+        self.module._Audioplayer__recreate_playback.assert_called_with("the-uuid", playing=True)
         self.assertEqual(result, "playing")
 
     def test_pause_playback_invalid_params(self):
@@ -1904,9 +1857,7 @@ class TestAudioplayer(unittest.TestCase):
         }
         self.module.players = {"the-uuid": player_data}
         self.module._Audioplayer__handle_end_of_playlist = Mock()
-        self.module._Audioplayer__play_track = Mock(
-            side_effect=Exception("Test exception")
-        )
+        self.module._Audioplayer__play_track = Mock(side_effect=Exception("Test exception"))
 
         result = self.module._Audioplayer__play_next_track("the-uuid")
 
@@ -2116,9 +2067,9 @@ class TestAudioplayer(unittest.TestCase):
 
         result = self.module.play_previous_track("the-uuid")
 
-        self.assertFalse(result)
+        self.assertTrue(result)
         self.assertEqual(player_data["playlist"]["index"], 0)
-        self.module._Audioplayer__play_track.assert_not_called()
+        self.module._Audioplayer__play_track.assert_called_with(track1, "the-uuid")
 
     def test_play_previous_track_error_playing_track(self):
         self.init()
@@ -2144,9 +2095,7 @@ class TestAudioplayer(unittest.TestCase):
             },
         }
         self.module.players = {"the-uuid": player_data}
-        self.module._Audioplayer__play_track = Mock(
-            side_effect=Exception("Test exception")
-        )
+        self.module._Audioplayer__play_track = Mock(side_effect=Exception("Test exception"))
 
         with self.assertRaises(Exception) as cm:
             self.module.play_previous_track("the-uuid")
@@ -2283,9 +2232,7 @@ class TestAudioplayer(unittest.TestCase):
             },
         }
         self.module.players = {"the-uuid": player_data}
-        self.module._Audioplayer__play_track = Mock(
-            side_effect=Exception("Test exception")
-        )
+        self.module._Audioplayer__play_track = Mock(side_effect=Exception("Test exception"))
 
         result = self.module.play_track("the-uuid", 1)
 
@@ -2548,7 +2495,7 @@ class TestAudioplayer(unittest.TestCase):
         player_data = {"uuid": "the-uuid", "player": None, "internal": {}}
 
         with patch("backend.audioplayer.Gst.ElementFactory.make", return_value=None):
-            with self.assertRaisesRegex(Exception, "Unable to create GStreamer playbin"):
+            with self.assertRaisesRegex(CommandError, "Unable to create GStreamer playbin"):
                 self.module._Audioplayer__create_playbin(player_data)
 
     def test__create_playbin_fails_when_autoaudiosink_unavailable(self):
@@ -2558,7 +2505,7 @@ class TestAudioplayer(unittest.TestCase):
 
         with patch("backend.audioplayer.Gst.ElementFactory.make") as make_mock:
             make_mock.side_effect = [playbin, None]
-            with self.assertRaisesRegex(Exception, "Unable to create autoaudiosink"):
+            with self.assertRaisesRegex(CommandError, "Unable to create autoaudiosink"):
                 self.module._Audioplayer__create_playbin(player_data)
 
     def test__create_playbin_fails_when_alsasink_unavailable(self):
@@ -2569,7 +2516,7 @@ class TestAudioplayer(unittest.TestCase):
 
         with patch("backend.audioplayer.Gst.ElementFactory.make") as make_mock:
             make_mock.side_effect = [playbin, None]
-            with self.assertRaisesRegex(Exception, "Unable to create alsasink"):
+            with self.assertRaisesRegex(CommandError, "Unable to create alsasink"):
                 self.module._Audioplayer__create_playbin(player_data)
 
     def test_set_audio_sink_invalid(self):
@@ -2652,9 +2599,7 @@ class TestAudioplayer(unittest.TestCase):
 
     def test__cancel_fade(self):
         self.init()
-        self.module.players = {
-            "the-uuid": {"internal": {"fade": {"start": 0}}}
-        }
+        self.module.players = {"the-uuid": {"internal": {"fade": {"start": 0}}}}
 
         self.module._Audioplayer__cancel_fade("the-uuid")
 
@@ -2738,9 +2683,7 @@ class TestAudioplayer(unittest.TestCase):
     def test__process_fades_skips_when_no_fade(self):
         self.init()
         playbin = Mock()
-        self.module.players = {
-            "the-uuid": {"player": playbin, "internal": {"fade": None}}
-        }
+        self.module.players = {"the-uuid": {"player": playbin, "internal": {"fade": None}}}
 
         self.module._Audioplayer__process_fades()
 
@@ -2866,9 +2809,7 @@ class TestAudioplayer(unittest.TestCase):
         player_data = self._build_player(None)
         self.module.players = {"the-uuid": player_data}
         playbin = Mock()
-        self.module._Audioplayer__create_playbin = Mock(
-            side_effect=lambda p: p.update({"player": playbin})
-        )
+        self.module._Audioplayer__create_playbin = Mock(side_effect=lambda p: p.update({"player": playbin}))
 
         self.module._Audioplayer__play_track(track, "the-uuid")
 
@@ -2901,9 +2842,7 @@ class TestAudioplayer(unittest.TestCase):
         new_playbin = Mock()
         player_data = self._build_player(old_playbin, position=555)
         self.module.players = {"the-uuid": player_data}
-        self.module._Audioplayer__create_playbin = Mock(
-            side_effect=lambda p: p.update({"player": new_playbin})
-        )
+        self.module._Audioplayer__create_playbin = Mock(side_effect=lambda p: p.update({"player": new_playbin}))
         self.module._Audioplayer__play_track = Mock()
         self.module._Audioplayer__seek_ns = Mock(return_value=True)
         self.module._Audioplayer__try_set_state = Mock(return_value=True)
@@ -2913,9 +2852,7 @@ class TestAudioplayer(unittest.TestCase):
         old_playbin.set_state.assert_called_with(Gst.State.NULL)
         self.module._Audioplayer__play_track.assert_called()
         self.module._Audioplayer__seek_ns.assert_called_with(new_playbin, 555)
-        self.module._Audioplayer__try_set_state.assert_called_with(
-            new_playbin, Gst.State.PLAYING
-        )
+        self.module._Audioplayer__try_set_state.assert_called_with(new_playbin, Gst.State.PLAYING)
         self.assertEqual(result, self.module._get_player_state(Gst.State.PLAYING))
 
     def test__recreate_playback_paused_and_with_fade(self):
@@ -2923,9 +2860,7 @@ class TestAudioplayer(unittest.TestCase):
         playbin = Mock()
         player_data = self._build_player(playbin, position=10)
         self.module.players = {"the-uuid": player_data}
-        self.module._Audioplayer__create_playbin = Mock(
-            side_effect=lambda p: p.update({"player": playbin})
-        )
+        self.module._Audioplayer__create_playbin = Mock(side_effect=lambda p: p.update({"player": playbin}))
         self.module._Audioplayer__play_track = Mock()
         self.module._Audioplayer__seek_ns = Mock()
         self.module._Audioplayer__try_set_state = Mock(return_value=True)
@@ -2954,9 +2889,7 @@ class TestAudioplayer(unittest.TestCase):
 
         player_data = self._build_player(playbin)
         self.module.players = {"the-uuid": player_data}
-        self.module._Audioplayer__create_playbin = Mock(
-            side_effect=lambda p: p.update({"player": playbin})
-        )
+        self.module._Audioplayer__create_playbin = Mock(side_effect=lambda p: p.update({"player": playbin}))
         self.module._Audioplayer__play_track = Mock()
         self.module._Audioplayer__seek_ns = Mock()
         self.module._Audioplayer__try_set_state = Mock(return_value=False)
@@ -2975,9 +2908,7 @@ class TestAudioplayer(unittest.TestCase):
         player_data = self._build_player(old_playbin, position=None)
         self.module.players = {"the-uuid": player_data}
         self.module._Audioplayer__get_position_ns = Mock(return_value=None)
-        self.module._Audioplayer__create_playbin = Mock(
-            side_effect=lambda p: p.update({"player": new_playbin})
-        )
+        self.module._Audioplayer__create_playbin = Mock(side_effect=lambda p: p.update({"player": new_playbin}))
         self.module._Audioplayer__play_track = Mock()
         self.module._Audioplayer__try_set_state = Mock(return_value=True)
 
@@ -2993,9 +2924,7 @@ class TestAudioplayer(unittest.TestCase):
 
         result = self.module._Audioplayer__resume_playback("the-uuid")
 
-        self.module._Audioplayer__recreate_playback.assert_called_with(
-            "the-uuid", playing=True
-        )
+        self.module._Audioplayer__recreate_playback.assert_called_with("the-uuid", playing=True)
         self.assertEqual(result, "playing")
 
     def test__resume_playback_with_fade_in(self):
@@ -3026,9 +2955,7 @@ class TestAudioplayer(unittest.TestCase):
 
         result = self.module._Audioplayer__resume_playback("the-uuid")
 
-        self.module._Audioplayer__recreate_playback.assert_called_with(
-            "the-uuid", playing=True
-        )
+        self.module._Audioplayer__recreate_playback.assert_called_with("the-uuid", playing=True)
         self.assertEqual(result, "playing")
 
     def test__resume_playback_fade_in_set_state_fails_recreates(self):
@@ -3042,9 +2969,7 @@ class TestAudioplayer(unittest.TestCase):
 
         result = self.module._Audioplayer__resume_playback("the-uuid")
 
-        self.module._Audioplayer__recreate_playback.assert_called_with(
-            "the-uuid", playing=True
-        )
+        self.module._Audioplayer__recreate_playback.assert_called_with("the-uuid", playing=True)
         self.assertEqual(result, "playing")
 
     def test_pause_playback_without_playbin(self):
@@ -3081,9 +3006,7 @@ class TestAudioplayer(unittest.TestCase):
         # Execute fade completion callback
         self.module._Audioplayer__try_set_state = Mock(return_value=True)
         on_complete()
-        self.module._Audioplayer__try_set_state.assert_called_with(
-            playbin, Gst.State.PAUSED
-        )
+        self.module._Audioplayer__try_set_state.assert_called_with(playbin, Gst.State.PAUSED)
         playbin.set_property.assert_called_with("volume", 0.5)
         self.assertEqual(player_data["internal"]["last_state"], Gst.State.PAUSED)
 
@@ -3107,9 +3030,10 @@ class TestAudioplayer(unittest.TestCase):
         self.module.stop_playback("the-uuid")
 
         self.module._Audioplayer__start_fade.assert_called()
-        on_complete = self.module._Audioplayer__start_fade.call_args[1].get(
-            "on_complete"
-        ) or self.module._Audioplayer__start_fade.call_args[0][4]
+        on_complete = (
+            self.module._Audioplayer__start_fade.call_args[1].get("on_complete")
+            or self.module._Audioplayer__start_fade.call_args[0][4]
+        )
 
         on_complete()
         playbin.set_state.assert_called_with(Gst.State.NULL)
@@ -3119,6 +3043,671 @@ class TestAudioplayer(unittest.TestCase):
         # do_stop no-op if player already removed
         self.module.players = {}
         on_complete()
+
+    def test_set_crossfade(self):
+        self.init()
+        self.module.set_crossfade(3500)
+        self.assertEqual(self.module._get_config_field("crossfade_ms"), 3500)
+
+    def test_set_crossfade_zero_tears_down_engines(self):
+        self.init()
+        engine = Mock()
+        self.module.players = {
+            "the-uuid": {
+                "uuid": "the-uuid",
+                "player": None,
+                "playlist": {"tracks": [], "index": 0},
+                "internal": {"crossfade": engine, "to_destroy": False},
+            }
+        }
+
+        self.module.set_crossfade(0)
+
+        engine.destroy.assert_called_once()
+        self.assertIsNone(self.module.players["the-uuid"]["internal"]["crossfade"])
+        self.assertEqual(self.module._get_config_field("crossfade_ms"), 0)
+
+    def test_set_crossfade_invalid(self):
+        self.init()
+        with self.assertRaises(InvalidParameter):
+            self.module.set_crossfade(-1)
+
+    def test_add_track_before_current_bumps_index(self):
+        self.init()
+        track1 = self.module._make_track("/resource/track1", "audio/mpeg")
+        track2 = self.module._make_track("/resource/track2", "audio/mpeg")
+        self.module.players = {
+            "the-uuid": {
+                "uuid": "the-uuid",
+                "player": None,
+                "pipeline": [],
+                "playlist": {
+                    "tracks": [track1, track2],
+                    "index": 1,
+                },
+                "internal": {"to_destroy": False},
+            }
+        }
+
+        with patch("backend.audioplayer.os.path.exists", return_value=True):
+            self.assertTrue(self.module.add_track("the-uuid", "/resource/track0", "audio/mpeg", track_index=0))
+
+        playlist = self.module.players["the-uuid"]["playlist"]
+        self.assertEqual(len(playlist["tracks"]), 3)
+        self.assertEqual(playlist["index"], 2)
+        self.assertEqual(playlist["tracks"][2], track2)
+
+    def test_auto_crossfade_next_rolls_back_index_on_failure(self):
+        self.init()
+        track1 = self.module._make_track("https://example.com/a.mp3", "audio/mpeg")
+        track2 = self.module._make_track("https://example.com/b.mp3", "audio/mpeg")
+        engine = Mock()
+        engine.is_crossfading = False
+        self.module.players = {
+            "the-uuid": {
+                "uuid": "the-uuid",
+                "player": None,
+                "playlist": {
+                    "tracks": [track1, track2],
+                    "index": 0,
+                    "repeat": False,
+                    "shuffle": False,
+                    "duration": 10,
+                    "metadata": {"title": "A"},
+                },
+                "internal": {
+                    "crossfade": engine,
+                    "tags_sent": True,
+                    "to_destroy": False,
+                },
+            }
+        }
+        self.module._Audioplayer__crossfade_to_track = Mock(return_value=False)
+
+        self.assertFalse(self.module._Audioplayer__auto_crossfade_next("the-uuid"))
+
+        playlist = self.module.players["the-uuid"]["playlist"]
+        self.assertEqual(playlist["index"], 0)
+        self.assertEqual(playlist["duration"], 10)
+        self.assertEqual(playlist["metadata"], {"title": "A"})
+        self.assertTrue(self.module.players["the-uuid"]["internal"]["tags_sent"])
+
+    def test__crossfade_enabled(self):
+        self.init()
+        self.assertFalse(self.module._Audioplayer__crossfade_enabled())
+        self.module._set_config_field("crossfade_ms", 2000)
+        self.assertTrue(self.module._Audioplayer__crossfade_enabled())
+
+    def test__create_player_skips_playbin_when_crossfade_enabled(self):
+        self.init()
+        self.module._set_config_field("crossfade_ms", 1500)
+        with patch.object(self.module, "_Audioplayer__create_playbin") as create_mock:
+            player = self.module._Audioplayer__create_player()
+        create_mock.assert_not_called()
+        self.assertIsNone(player["player"])
+        self.assertIsNone(player["internal"]["crossfade"])
+
+    def test__play_track_uses_crossfade_engine(self):
+        self.init()
+        self.module._set_config_field("crossfade_ms", 2000)
+        track = {"resource": "https://example.com/a.mp3", "audio_format": "audio/mpeg"}
+        player = {
+            "uuid": "the-uuid",
+            "player": None,
+            "playlist": {
+                "index": 0,
+                "tracks": [track],
+                "volume": 80,
+                "metadata": None,
+                "duration": None,
+            },
+            "internal": {
+                "to_destroy": False,
+                "tags_sent": False,
+                "last_state": Gst.State.NULL,
+                "target_volume": 1.0,
+                "fade": None,
+                "position": None,
+                "crossfade": None,
+            },
+        }
+        self.module.players = {"the-uuid": player}
+        engine = Mock()
+        engine.get_state.return_value = "playing"
+        self.module._Audioplayer__ensure_crossfade_engine = Mock(return_value=engine)
+        self.module._Audioplayer__send_crossfade_playback_event = Mock()
+        self.module._Audioplayer__resource_to_uri = Mock(return_value="https://example.com/a.mp3")
+
+        self.module._Audioplayer__play_track(track, "the-uuid", volume=80)
+
+        engine.play.assert_called_with("https://example.com/a.mp3", 0.8)
+        self.assertEqual(player["internal"]["last_state"], Gst.State.PLAYING)
+
+    def test__auto_crossfade_next(self):
+        self.init()
+        self.module._set_config_field("crossfade_ms", 3000)
+        engine = Mock()
+        engine.is_crossfading = False
+        player = {
+            "uuid": "the-uuid",
+            "player": None,
+            "playlist": {
+                "index": 0,
+                "tracks": [
+                    {"resource": "/tmp/a.mp3", "audio_format": "audio/mpeg"},
+                    {"resource": "/tmp/b.mp3", "audio_format": "audio/mpeg"},
+                ],
+                "volume": 100,
+                "repeat": False,
+                "shuffle": False,
+                "metadata": None,
+                "duration": None,
+            },
+            "internal": {
+                "crossfade": engine,
+                "tags_sent": True,
+            },
+        }
+        self.module.players = {"the-uuid": player}
+        self.module._Audioplayer__crossfade_to_track = Mock(return_value=True)
+
+        result = self.module._Audioplayer__auto_crossfade_next("the-uuid")
+
+        self.assertTrue(result)
+        self.assertEqual(player["playlist"]["index"], 1)
+        self.module._Audioplayer__crossfade_to_track.assert_called()
+
+    def test__process_crossfades_triggers_auto(self):
+        self.init()
+        self.module._set_config_field("crossfade_ms", 2000)
+        engine = Mock()
+        engine.is_crossfading = False
+        engine.get_state.return_value = "playing"
+        engine.should_crossfade.return_value = True
+        engine.poll_messages.return_value = []
+        self.module.players = {
+            "the-uuid": {
+                "internal": {"to_destroy": False, "crossfade": engine},
+            }
+        }
+        self.module._Audioplayer__auto_crossfade_next = Mock()
+
+        self.module._Audioplayer__process_crossfades()
+
+        engine.process.assert_called_once()
+        self.module._Audioplayer__auto_crossfade_next.assert_called_with("the-uuid")
+
+    def test__set_volume_on_crossfade_engine(self):
+        self.init()
+        engine = Mock()
+        self.module.players = {
+            "the-uuid": {
+                "player": None,
+                "playlist": {"volume": 50},
+                "internal": {
+                    "fade": None,
+                    "target_volume": 0.5,
+                    "crossfade": engine,
+                },
+            }
+        }
+
+        self.module._set_volume("the-uuid", 70)
+
+        engine.set_volume.assert_called_with(0.7)
+        self.assertEqual(self.module.players["the-uuid"]["playlist"]["volume"], 70)
+
+    def test__destroy_player_crossfade_destroy_exception(self):
+        self.init()
+        engine = Mock()
+        engine.destroy.side_effect = Exception("boom")
+        player = {
+            "uuid": "the-uuid",
+            "player": None,
+            "internal": {"crossfade": engine, "fade": None},
+        }
+        self.module.players = {"the-uuid": player}
+
+        self.module._Audioplayer__destroy_player(player)
+
+        self.assertNotIn("the-uuid", self.module.players)
+        self.assertIsNone(player["internal"]["crossfade"])
+
+    def test__teardown_crossfade_engine_unknown_player_and_destroy_error(self):
+        self.init()
+        self.module._Audioplayer__teardown_crossfade_engine("missing")
+        engine = Mock()
+        engine.destroy.side_effect = RuntimeError("x")
+        self.module.players = {
+            "the-uuid": {"internal": {"crossfade": engine}},
+        }
+        self.module._Audioplayer__teardown_crossfade_engine("the-uuid")
+        self.assertIsNone(self.module.players["the-uuid"]["internal"]["crossfade"])
+
+    def test__process_crossfades_skips_to_destroy_and_handles_bus(self):
+        self.init()
+        self.module._set_config_field("crossfade_ms", 2000)
+        engine = Mock()
+        engine.is_crossfading = False
+        engine.get_state.return_value = "playing"
+        engine.should_crossfade.return_value = False
+        tag_msg = Mock()
+        tag_msg.type = Gst.MessageType.TAG
+        tag_msg.parse_tag.return_value = Mock()
+        dur_msg = Mock()
+        dur_msg.type = Gst.MessageType.DURATION_CHANGED
+        engine.poll_messages.return_value = [tag_msg, dur_msg]
+        self.module.players = {
+            "dead": {"internal": {"to_destroy": True, "crossfade": Mock()}},
+            "the-uuid": {
+                "playlist": {"metadata": None},
+                "internal": {
+                    "to_destroy": False,
+                    "crossfade": engine,
+                    "tags_sent": False,
+                    "last_state": Gst.State.PLAYING,
+                },
+            },
+        }
+        self.module._Audioplayer__get_audio_metadata = Mock(
+            return_value=(True, {"title": "T", "artist": None, "album": None})
+        )
+        self.module._Audioplayer__send_crossfade_playback_event = Mock()
+        self.module._Audioplayer__auto_crossfade_next = Mock()
+
+        self.module._Audioplayer__process_crossfades()
+
+        self.module._Audioplayer__send_crossfade_playback_event.assert_called()
+        self.assertTrue(self.module.players["the-uuid"]["internal"]["tags_sent"])
+
+    def test__process_crossfades_exception_is_logged(self):
+        self.init()
+        self.module._set_config_field("crossfade_ms", 1000)
+        engine = Mock()
+        engine.process.side_effect = Exception("fail")
+        self.module.players = {
+            "the-uuid": {"internal": {"to_destroy": False, "crossfade": engine}},
+        }
+        self.module.logger.exception = Mock()
+
+        self.module._Audioplayer__process_crossfades()
+
+        self.module.logger.exception.assert_called()
+
+    def test__process_crossfade_bus_message_unknown_player(self):
+        self.init()
+        self.module._Audioplayer__process_crossfade_bus_message("nope", Mock())
+
+    @patch("backend.audioplayer.CrossfadeEngine")
+    def test__ensure_crossfade_engine_creates_and_stops_playbin(self, engine_cls):
+        self.init()
+        playbin = Mock()
+        playbin.set_state.side_effect = Exception("null fail")
+        engine = Mock()
+        engine_cls.return_value = engine
+        player = {
+            "uuid": "the-uuid",
+            "player": playbin,
+            "internal": {"crossfade": None},
+        }
+        self.module.players = {"the-uuid": player}
+
+        created = self.module._Audioplayer__ensure_crossfade_engine("the-uuid")
+
+        self.assertIs(created, engine)
+        self.assertIs(player["internal"]["crossfade"], engine)
+        self.assertIsNone(player["player"])
+        # second call returns existing
+        self.assertIs(self.module._Audioplayer__ensure_crossfade_engine("the-uuid"), engine)
+
+    def test__on_crossfade_eos_advances_or_sends_event(self):
+        self.init()
+        self.module.players = {}
+        self.module._Audioplayer__on_crossfade_eos("missing")
+
+        engine = Mock()
+        self.module.players = {
+            "the-uuid": {
+                "internal": {"crossfade": engine, "last_state": Gst.State.PLAYING},
+                "playlist": {"tracks": [], "index": 0, "metadata": None, "duration": None},
+            }
+        }
+        self.module._Audioplayer__play_next_track = Mock(return_value=False)
+        self.module._Audioplayer__send_crossfade_playback_event = Mock()
+
+        self.module._Audioplayer__on_crossfade_eos("the-uuid")
+
+        self.module._Audioplayer__send_crossfade_playback_event.assert_called_with("the-uuid", force=True)
+
+    def test__auto_crossfade_next_repeat_shuffle_and_exception(self):
+        self.init()
+        track = {"resource": "https://x/a.mp3", "audio_format": "audio/mpeg"}
+        engine = Mock()
+        engine.is_crossfading = False
+        player = {
+            "uuid": "the-uuid",
+            "playlist": {
+                "tracks": [track],
+                "index": 0,
+                "repeat": True,
+                "shuffle": True,
+                "duration": None,
+                "metadata": None,
+                "volume": 100,
+            },
+            "internal": {"crossfade": engine, "tags_sent": False},
+        }
+        self.module.players = {"the-uuid": player}
+        self.module.shuffle_playlist = Mock()
+        self.module._Audioplayer__crossfade_to_track = Mock(side_effect=RuntimeError("x"))
+
+        self.assertFalse(self.module._Audioplayer__auto_crossfade_next("the-uuid"))
+        self.module.shuffle_playlist.assert_called_with("the-uuid")
+        self.assertEqual(player["playlist"]["index"], 0)
+
+        engine.is_crossfading = True
+        self.assertFalse(self.module._Audioplayer__auto_crossfade_next("the-uuid"))
+        self.assertFalse(self.module._Audioplayer__auto_crossfade_next("missing"))
+
+    def test__crossfade_to_track_success_and_failures(self):
+        self.init()
+        self.module._set_config_field("crossfade_ms", 1500)
+        engine = Mock()
+        player = {
+            "uuid": "the-uuid",
+            "playlist": {"volume": 50, "metadata": None, "duration": None},
+            "internal": {"crossfade": engine, "last_state": Gst.State.PAUSED},
+        }
+        self.module.players = {"the-uuid": player}
+        self.module._Audioplayer__ensure_crossfade_engine = Mock(return_value=engine)
+        self.module._Audioplayer__resource_to_uri = Mock(return_value="https://x/a.mp3")
+        self.module._Audioplayer__send_crossfade_playback_event = Mock()
+
+        track = {"resource": "https://x/a.mp3", "audio_format": "audio/mpeg"}
+        self.assertTrue(self.module._Audioplayer__crossfade_to_track("the-uuid", track))
+        engine.crossfade_to.assert_called()
+
+        engine.crossfade_to.side_effect = Exception("fail")
+        self.assertFalse(self.module._Audioplayer__crossfade_to_track("the-uuid", track))
+
+    def test__send_crossfade_playback_event_paths(self):
+        self.init()
+        self.module._Audioplayer__send_crossfade_playback_event("missing")
+
+        decode = Mock()
+        decode.query_duration.return_value = (True, 5 * Gst.SECOND)
+        engine = Mock()
+        engine.get_state.return_value = "playing"
+        engine.active_slot = "a"
+        engine.slots = {"a": {"decode": decode}}
+        player = {
+            "internal": {"last_state": Gst.State.PLAYING, "crossfade": engine},
+            "playlist": {
+                "index": 0,
+                "tracks": [{"resource": "x", "audio_format": "audio/mpeg"}],
+                "metadata": None,
+                "duration": None,
+            },
+        }
+        self.module.players = {"the-uuid": player}
+        self.module.event_playback_update.send = Mock()
+
+        self.module._Audioplayer__send_crossfade_playback_event("the-uuid", force=False)
+        self.module.event_playback_update.send.assert_not_called()
+
+        self.module._Audioplayer__send_crossfade_playback_event("the-uuid", force=True)
+        self.assertEqual(player["playlist"]["duration"], 5)
+        self.module.event_playback_update.send.assert_called()
+
+        decode.query_duration.side_effect = Exception("q")
+        self.module._Audioplayer__send_crossfade_playback_event("the-uuid", force=True)
+
+    def test__play_track_crossfade_paused_and_unsupported_file(self):
+        self.init()
+        engine = Mock()
+        player = {
+            "uuid": "the-uuid",
+            "playlist": {"volume": 40, "metadata": "x", "duration": 1},
+            "internal": {
+                "crossfade": engine,
+                "tags_sent": True,
+                "last_state": Gst.State.NULL,
+                "target_volume": 1.0,
+                "fade": object(),
+            },
+        }
+        self.module.players = {"the-uuid": player}
+        self.module._Audioplayer__ensure_crossfade_engine = Mock(return_value=engine)
+        self.module._Audioplayer__resource_to_uri = Mock(return_value="file:///a.mp3")
+        self.module._Audioplayer__send_crossfade_playback_event = Mock()
+
+        with patch("backend.audioplayer.Audioplayer._is_filepath", return_value=True):
+            self.module._Audioplayer__get_file_audio_format = Mock(return_value=None)
+            with self.assertRaises(CommandError):
+                self.module._Audioplayer__play_track_crossfade(
+                    {"resource": "/a.mp3", "audio_format": None}, "the-uuid"
+                )
+
+            self.module._Audioplayer__get_file_audio_format = Mock(return_value="audio/mpeg")
+            self.module._Audioplayer__play_track_crossfade(
+                {"resource": "/a.mp3", "audio_format": None}, "the-uuid", paused=True
+            )
+        engine.pause.assert_called()
+        self.assertEqual(player["internal"]["last_state"], Gst.State.PAUSED)
+
+    def test_pause_playback_routes_to_crossfade(self):
+        self.init()
+        engine = Mock()
+        engine.get_state.return_value = "playing"
+        self.module.players = {
+            "the-uuid": {
+                "player": None,
+                "playlist": {"volume": 100},
+                "internal": {"crossfade": engine, "fade": None, "last_state": Gst.State.PLAYING},
+            }
+        }
+        self.module._Audioplayer__send_crossfade_playback_event = Mock()
+
+        state = self.module.pause_playback("the-uuid")
+
+        engine.pause.assert_called()
+        self.assertEqual(state, "paused")
+
+        engine.get_state.return_value = "paused"
+        state = self.module.pause_playback("the-uuid", force_play=True)
+        engine.resume.assert_called()
+        self.assertEqual(state, "playing")
+
+    def test_stop_playback_crossfade_stop_exception(self):
+        self.init()
+        engine = Mock()
+        engine.stop.side_effect = Exception("stop")
+        self.module.players = {
+            "the-uuid": {
+                "uuid": "the-uuid",
+                "player": None,
+                "playlist": {},
+                "internal": {"crossfade": engine, "fade": None, "to_destroy": False},
+            }
+        }
+        self.module.event_playback_update.send = Mock()
+
+        self.module.stop_playback("the-uuid")
+
+        self.assertTrue(self.module.players["the-uuid"]["internal"]["to_destroy"])
+
+    def test__play_next_track_crossfade_path(self):
+        self.init()
+        self.module._set_config_field("crossfade_ms", 2000)
+        engine = Mock()
+        engine.get_state.return_value = "playing"
+        engine.is_crossfading = False
+        track1 = {"resource": "https://a", "audio_format": "audio/mpeg"}
+        track2 = {"resource": "https://b", "audio_format": "audio/mpeg"}
+        self.module.players = {
+            "the-uuid": {
+                "playlist": {
+                    "tracks": [track1, track2],
+                    "index": 0,
+                    "duration": None,
+                    "repeat": False,
+                    "shuffle": False,
+                },
+                "internal": {"crossfade": engine},
+            }
+        }
+        self.module._Audioplayer__crossfade_to_track = Mock(return_value=True)
+        self.assertTrue(self.module._Audioplayer__play_next_track("the-uuid"))
+        self.module._Audioplayer__crossfade_to_track.assert_called()
+
+        self.module.players["the-uuid"]["playlist"]["index"] = 0
+        self.module._Audioplayer__crossfade_to_track = Mock(return_value=False)
+        self.assertFalse(self.module._Audioplayer__play_next_track("the-uuid"))
+
+    def test__process_gstreamer_message_eos_with_crossfade_backend(self):
+        self.init()
+        msg = GstreamerMsg()
+        msg.type = Gst.MessageType.EOS
+        player = Mock()
+        engine = Mock()
+        self.module.players = {
+            "the-uuid": {
+                "player": None,
+                "internal": {"crossfade": engine, "to_destroy": False, "tags_sent": False},
+                "playlist": {"tracks": [], "index": 0, "metadata": None, "duration": None},
+            }
+        }
+        self.module._Audioplayer__play_next_track = Mock()
+        self.module._Audioplayer__send_crossfade_playback_event = Mock()
+
+        self.module._Audioplayer__process_gstreamer_message("the-uuid", player, msg)
+
+        self.module._Audioplayer__send_crossfade_playback_event.assert_called_with("the-uuid", force=True)
+
+    def test__send_playback_event_get_state_exception(self):
+        self.init()
+        playbin = Mock()
+        playbin.get_state.side_effect = Exception("gst")
+        playbin.query_duration.side_effect = Exception("dur")
+        self.module.players = {
+            "the-uuid": {
+                "playlist": {
+                    "index": 0,
+                    "tracks": [{"resource": "x", "audio_format": "audio/mpeg"}],
+                    "metadata": None,
+                    "duration": None,
+                },
+                "internal": {"last_state": Gst.State.PLAYING},
+            }
+        }
+        self.module.event_playback_update.send = Mock()
+
+        self.module._Audioplayer__send_playback_event("the-uuid", playbin, force=True)
+
+        self.module.event_playback_update.send.assert_called()
+
+    def test__process_crossfades_no_engine_and_busy_engine(self):
+        self.init()
+        self.module._set_config_field("crossfade_ms", 2000)
+        busy = Mock()
+        busy.is_crossfading = True
+        busy.get_state.return_value = "playing"
+        busy.poll_messages.return_value = []
+        paused = Mock()
+        paused.is_crossfading = False
+        paused.get_state.return_value = "paused"
+        paused.poll_messages.return_value = []
+        self.module.players = {
+            "no-engine": {"internal": {"to_destroy": False, "crossfade": None}},
+            "busy": {"internal": {"to_destroy": False, "crossfade": busy}},
+            "paused": {"internal": {"to_destroy": False, "crossfade": paused}},
+        }
+        self.module._Audioplayer__auto_crossfade_next = Mock()
+
+        self.module._Audioplayer__process_crossfades()
+
+        self.module._Audioplayer__auto_crossfade_next.assert_not_called()
+
+    @patch("backend.audioplayer.CrossfadeEngine")
+    def test__ensure_crossfade_engine_callbacks(self, engine_cls):
+        self.init()
+        captured = {}
+
+        def capture(**kwargs):
+            captured.update(kwargs)
+            return Mock()
+
+        engine_cls.side_effect = capture
+        self.module.players = {
+            "the-uuid": {"player": None, "internal": {"crossfade": None}},
+        }
+        self.module._Audioplayer__on_crossfade_eos = Mock()
+        self.module.logger.error = Mock()
+
+        self.module._Audioplayer__ensure_crossfade_engine("the-uuid")
+
+        captured["on_eos"]()
+        self.module._Audioplayer__on_crossfade_eos.assert_called_with("the-uuid")
+        captured["on_error"]("boom")
+        self.module.logger.error.assert_called()
+
+    def test__auto_crossfade_next_end_without_repeat(self):
+        self.init()
+        engine = Mock()
+        engine.is_crossfading = False
+        self.module.players = {
+            "the-uuid": {
+                "playlist": {
+                    "tracks": [{"resource": "a", "audio_format": "audio/mpeg"}],
+                    "index": 0,
+                    "repeat": False,
+                    "shuffle": False,
+                },
+                "internal": {"crossfade": engine},
+            }
+        }
+
+        self.assertFalse(self.module._Audioplayer__auto_crossfade_next("the-uuid"))
+
+    def test__auto_crossfade_next_missing_engine(self):
+        self.init()
+        self.module.players = {
+            "the-uuid": {
+                "playlist": {"tracks": [], "index": 0, "repeat": False},
+                "internal": {"crossfade": None},
+            }
+        }
+        self.assertFalse(self.module._Audioplayer__auto_crossfade_next("the-uuid"))
+
+    @patch.object(Audioplayer, "_is_filepath", return_value=True)
+    def test__crossfade_to_track_filepath_supported_and_not(self, _is_fp):
+        self.init()
+        engine = Mock()
+        self.module.players = {
+            "the-uuid": {
+                "playlist": {"volume": 100, "metadata": None, "duration": None},
+                "internal": {"crossfade": engine, "last_state": Gst.State.NULL},
+            }
+        }
+        self.module._Audioplayer__ensure_crossfade_engine = Mock(return_value=engine)
+        self.module._Audioplayer__resource_to_uri = Mock(return_value="file:///tmp/ok.mp3")
+        self.module._Audioplayer__send_crossfade_playback_event = Mock()
+
+        with patch.object(
+            self.module, "_Audioplayer__get_file_audio_format", return_value=None
+        ):
+            with self.assertRaises(CommandError):
+                self.module._Audioplayer__crossfade_to_track(
+                    "the-uuid", {"resource": "/tmp/nope.xyz", "audio_format": None}
+                )
+
+        track = {"resource": "/tmp/ok.mp3", "audio_format": None}
+        with patch.object(
+            self.module, "_Audioplayer__get_file_audio_format", return_value="audio/mpeg"
+        ):
+            self.assertTrue(self.module._Audioplayer__crossfade_to_track("the-uuid", track))
+        self.assertEqual(track["audio_format"], "audio/mpeg")
+        engine.crossfade_to.assert_called()
 
 
 class TestAudioplayerPlaybackUpdateEvent(unittest.TestCase):

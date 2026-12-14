@@ -5,7 +5,7 @@
 angular
 .module('Cleep')
 .directive('audioplayerConfigComponent', ['$rootScope', 'cleepService', 'toastService', 'audioplayerService', '$mdDialog',
-function($rootScope, cleepService, toastService, audioplayerService, $mdDialog) {
+function($rootScope, cleepService, toast, audioplayerService, $mdDialog) {
 
     var audioplayerConfigController = function($scope) {
         var self = this;
@@ -26,6 +26,7 @@ function($rootScope, cleepService, toastService, audioplayerService, $mdDialog) 
         self.players = [];
         self.fadeInMs = 0;
         self.fadeOutMs = 0;
+        self.crossfadeMs = 0;
 
         self.$onInit = function() {
             cleepService.getModuleConfig('audioplayer');
@@ -42,32 +43,53 @@ function($rootScope, cleepService, toastService, audioplayerService, $mdDialog) 
             audioplayerService.setFade(Number(self.fadeInMs) || 0, Number(self.fadeOutMs) || 0)
                 .then((response) => {
                     if (response && response.error) {
-                        toastService.error('Unable to save fade settings');
+                        toast.error('Unable to save fade settings');
+                        throw new Error('fade');
+                    }
+                    return audioplayerService.setCrossfade(Number(self.crossfadeMs) || 0);
+                })
+                .then((response) => {
+                    if (response && response.error) {
+                        toast.error('Unable to save crossfade settings');
                         return;
                     }
-                    cleepService.reloadModuleConfig('audioplayer');
+                    return cleepService.reloadModuleConfig('audioplayer');
+                })
+                .then(() => {
+                    toast.success('Fade settings saved');
+                })
+                .catch((error) => {
+                    if (error && error.message !== 'fade') {
+                        toast.error('Unable to save fade settings');
+                    }
                 });
+        };
+
+        self._playerId = function(item) {
+            return (item && item.playerId) || self.selectedPlayerId;
         };
 
         self.play = function() {
             audioplayerService.play(self.url, self.selectedFormat);
         };
 
-        self.pause = function() {
-            audioplayerService.pause(self.selectedPlayerId);
+        self.pause = function(item) {
+            audioplayerService.pause(self._playerId(item));
         };
 
-        self.stop = function() {
-            audioplayerService.stop(self.selectedPlayerId);
-            self.cancelDialog();
+        self.stop = function(item) {
+            audioplayerService.stop(self._playerId(item));
+            if (!item || item.playerId === self.selectedPlayerId) {
+                self.cancelDialog();
+            }
         };
 
-        self.next = function() {
-            audioplayerService.next(self.selectedPlayerId);
+        self.next = function(item) {
+            audioplayerService.next(self._playerId(item));
         };
 
-        self.previous = function() {
-            audioplayerService.previous(self.selectedPlayerId);
+        self.previous = function(item) {
+            audioplayerService.previous(self._playerId(item));
         };
 
         self.setVolume = function() {
@@ -106,6 +128,18 @@ function($rootScope, cleepService, toastService, audioplayerService, $mdDialog) 
                     }
                     self.loadPlaylist(self.selectedPlayerId);
                 });
+        };
+
+        self.getDialogPlayer = function() {
+            const players = self.audioplayerService.players || [];
+            const byId = players.find((player) => player.playeruuid === self.selectedPlayerId);
+            if (byId) {
+                return byId;
+            }
+            if (self.playerIndex != null && players[self.playerIndex]) {
+                return players[self.playerIndex];
+            }
+            return {};
         };
 
         self.loadPlaylist = function(playerId) {
@@ -150,9 +184,12 @@ function($rootScope, cleepService, toastService, audioplayerService, $mdDialog) 
 
         self.parsePlayers = function(rawPlayers) {
             self.players = [];
-            for (const player of rawPlayers) {
-                const title = player.metadata?.title ?? player.track.resource;
-                const subtitle = player.metadata?.title ? player.metadata.artist || 'no artist' + ' - ' + player.metadata.album || 'no album' : player.track.audio_format;
+            for (const player of (rawPlayers || [])) {
+                const track = player.track || {};
+                const title = player.metadata?.title ?? track.resource ?? 'Unknown';
+                const subtitle = player.metadata?.title
+                    ? (player.metadata.artist || 'no artist') + ' - ' + (player.metadata.album || 'no album')
+                    : (track.audio_format || '');
 
                 self.players.push({
                     title,
@@ -182,6 +219,7 @@ function($rootScope, cleepService, toastService, audioplayerService, $mdDialog) 
                 }
                 self.fadeInMs = config.fade_in_ms || 0;
                 self.fadeOutMs = config.fade_out_ms || 0;
+                self.crossfadeMs = config.crossfade_ms || 0;
             },
             true
         );

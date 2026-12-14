@@ -5,20 +5,25 @@ import random
 import time
 from pathlib import Path
 from urllib.parse import urlparse
+
 import gi
 
 # pylint: disable=C0413
 gi.require_version("Gst", "1.0")
-from gi.repository import Gst
 import magic
+from cleep.common import CATEGORIES
+from cleep.core import CleepModule
 from cleep.exception import (
-    MissingParameter,
-    InvalidParameter,
     CommandError,
     CommandInfo,
+    InvalidParameter,
+    MissingParameter,
 )
-from cleep.core import CleepModule
-from cleep.common import CATEGORIES
+from gi.repository import Gst
+
+from .crossfade import CrossfadeEngine
+
+__all__ = ["Audioplayer"]
 
 
 class Audioplayer(CleepModule):
@@ -27,10 +32,11 @@ class Audioplayer(CleepModule):
 
     Generic audio player based on GStreamer playbin.
     Players stay alive while paused for fast resume; stop destroys the player.
+    Optional playlist crossfade uses a dual-channel audiomixer engine.
     """
 
     MODULE_AUTHOR = "Cleep"
-    MODULE_VERSION = "1.4.0"
+    MODULE_VERSION = "2.0.0"
     MODULE_DEPS = []
     MODULE_DESCRIPTION = "Enjoy music playback"
     MODULE_LONGDESCRIPTION = (
@@ -41,13 +47,15 @@ class Audioplayer(CleepModule):
         "<li>Read audio metadata when available</li>"
         "<li>Implement minimalist player playlist</li>"
         "<li>Fade in/out support</li>"
+        "<li>Playlist crossfade (overlapping tracks)</li>"
         "<li>Propagate significative player events</li>"
         "</ul>"
     )
     MODULE_TAGS = ["audio", "music", "playback", "player"]
     MODULE_CATEGORY = CATEGORIES.MEDIA
+    MODULE_COUNTRY = None
     MODULE_URLINFO = "https://github.com/CleepDevice/cleepapp-audioplayer"
-    MODULE_URLHELP = None
+    MODULE_URLHELP = "https://github.com/CleepDevice/cleepapp-audioplayer/wiki"
     MODULE_URLSITE = None
     MODULE_URLBUGS = "https://github.com/CleepDevice/cleepapp-audioplayer/issues"
 
@@ -57,6 +65,7 @@ class Audioplayer(CleepModule):
         "alsa_device": "default",
         "fade_in_ms": 0,
         "fade_out_ms": 0,
+        "crossfade_ms": 0,  # 0 disables; overlapping track transition duration
     }
 
     # Supported audio formats (mime). playbin decodes them; list is used for validation.
@@ -145,9 +154,11 @@ class Audioplayer(CleepModule):
                 "target_volume": 1.0,
                 "fade": None,
                 "position": None,
+                "crossfade": None,
             },
         }
-        self.__create_playbin(player)
+        if not self.__crossfade_enabled():
+            self.__create_playbin(player)
         return player
 
     def __create_playbin(self, player):
@@ -159,7 +170,7 @@ class Audioplayer(CleepModule):
         """
         playbin = Gst.ElementFactory.make("playbin", player["uuid"])
         if not playbin:
-            raise Exception("Unable to create GStreamer playbin")
+            raise CommandError("Unable to create GStreamer playbin")
 
         playbin.set_property("flags", self.PLAYBIN_FLAGS)
 
@@ -167,12 +178,12 @@ class Audioplayer(CleepModule):
         if audio_sink_name == "alsa":
             audio_sink = Gst.ElementFactory.make("alsasink", "audio-sink")
             if not audio_sink:
-                raise Exception("Unable to create alsasink")
+                raise CommandError("Unable to create alsasink")
             audio_sink.set_property("device", self._get_config_field("alsa_device"))
         else:
             audio_sink = Gst.ElementFactory.make("autoaudiosink", "audio-sink")
             if not audio_sink:
-                raise Exception("Unable to create autoaudiosink")
+                raise CommandError("Unable to create autoaudiosink")
         playbin.set_property("audio-sink", audio_sink)
 
         video_sink = Gst.ElementFactory.make("fakesink", "video-sink")
@@ -195,24 +206,35 @@ class Audioplayer(CleepModule):
         Destroy player. This method should be exclusively used during app cycle life.
         """
         player["internal"]["fade"] = None
+        engine = player["internal"].get("crossfade")
+        if engine:
+            try:
+                engine.destroy()
+            except Exception:
+                self.logger.exception(
+                    'Unable to destroy crossfade engine for player "%s"',
+                    player.get("uuid"),
+                )
+            player["internal"]["crossfade"] = None
         if player["player"]:
             player["player"].set_state(Gst.State.NULL)
             player["player"] = None
         if player["uuid"] in self.players:
             del self.players[player["uuid"]]
 
+    def __crossfade_enabled(self):
+        """Return True when playlist crossfade duration is configured."""
+        return (self._get_config_field("crossfade_ms") or 0) > 0
+
     def _on_process(self):
         """
         On process
         """
         self.__process_fades()
+        self.__process_crossfades()
         self.__process_players_messages()
 
-        players_to_delete = [
-            player_uuid
-            for player_uuid, player in self.players.items()
-            if player["internal"]["to_destroy"]
-        ]
+        players_to_delete = [player_uuid for player_uuid, player in self.players.items() if player["internal"]["to_destroy"]]
         if players_to_delete:
             self.logger.debug("Players to delete: %s", players_to_delete)
             for player_uuid in players_to_delete:
@@ -235,9 +257,7 @@ class Audioplayer(CleepModule):
             try:
                 player["player"].set_property("volume", max(0.0, volume))
             except Exception:
-                self.logger.exception(
-                    'Unable to apply fade volume on player "%s"', player_uuid
-                )
+                self.logger.exception('Unable to apply fade volume on player "%s"', player_uuid)
                 player["internal"]["fade"] = None
                 continue
 
@@ -248,9 +268,7 @@ class Audioplayer(CleepModule):
                     try:
                         on_complete()
                     except Exception:
-                        self.logger.exception(
-                            'Fade completion failed for player "%s"', player_uuid
-                        )
+                        self.logger.exception('Fade completion failed for player "%s"', player_uuid)
 
     def __start_fade(self, player_uuid, start, end, duration_ms, on_complete=None):
         """
@@ -286,6 +304,231 @@ class Audioplayer(CleepModule):
         if player_uuid in self.players:
             self.players[player_uuid]["internal"]["fade"] = None
 
+    def __teardown_crossfade_engine(self, player_uuid):
+        """Destroy and clear a player's CrossfadeEngine if present."""
+        if player_uuid not in self.players:
+            return
+        player = self.players[player_uuid]
+        engine = player["internal"].get("crossfade")
+        if not engine:
+            return
+        try:
+            engine.destroy()
+        except Exception:
+            self.logger.exception('Unable to destroy crossfade engine for player "%s"', player_uuid)
+        player["internal"]["crossfade"] = None
+
+    def __teardown_all_crossfade_engines(self):
+        """Destroy every live CrossfadeEngine (e.g. when crossfade is disabled)."""
+        for player_uuid in list(self.players.keys()):
+            self.__teardown_crossfade_engine(player_uuid)
+
+    def __process_crossfades(self):
+        """
+        Advance crossfade engines and auto-start overlapping transitions.
+        """
+        if not self.__crossfade_enabled():
+            return
+
+        crossfade_ms = self._get_config_field("crossfade_ms")
+        for player_uuid, player in list(self.players.items()):
+            if player["internal"]["to_destroy"]:
+                continue
+            engine = player["internal"].get("crossfade")
+            if not engine:
+                continue
+
+            try:
+                engine.process()
+                for message in engine.poll_messages():
+                    self.__process_crossfade_bus_message(player_uuid, message)
+                if engine.is_crossfading or engine.get_state() != "playing":
+                    continue
+                if engine.should_crossfade(crossfade_ms):
+                    self.__auto_crossfade_next(player_uuid)
+            except Exception:
+                self.logger.exception('Crossfade process failed for player "%s"', player_uuid)
+
+    def __process_crossfade_bus_message(self, player_uuid, message):
+        """Handle TAG / DURATION from CrossfadeEngine bus (EOS/ERROR already dispatched)."""
+        if player_uuid not in self.players:
+            return
+        player = self.players[player_uuid]
+        message_type = message.type
+        if message_type == Gst.MessageType.TAG and not player["internal"]["tags_sent"]:
+            tags = message.parse_tag()
+            complete, metadata = self.__get_audio_metadata(tags)
+            self.logger.debug(
+                'Player "%s" crossfade TAG [complete=%s]: %s',
+                player_uuid,
+                complete,
+                metadata,
+            )
+            if metadata.get("title") or metadata.get("artist") or metadata.get("album"):
+                player["playlist"]["metadata"] = metadata
+            if complete:
+                player["internal"]["tags_sent"] = True
+                self.__send_crossfade_playback_event(player_uuid, force=True)
+        elif message_type == Gst.MessageType.DURATION_CHANGED:
+            self.logger.debug('Player "%s" crossfade DURATION_CHANGED', player_uuid)
+            self.__send_crossfade_playback_event(player_uuid, force=True)
+
+    def __ensure_crossfade_engine(self, player_uuid):
+        """
+        Create CrossfadeEngine for player if missing.
+
+        Returns:
+            CrossfadeEngine
+        """
+        player = self.players[player_uuid]
+        engine = player["internal"].get("crossfade")
+        if engine:
+            return engine
+
+        def on_eos():
+            self.__on_crossfade_eos(player_uuid)
+
+        def on_error(message):
+            self.logger.error('Crossfade engine error on player "%s": %s', player_uuid, message)
+
+        engine = CrossfadeEngine(
+            audio_sink=self._get_config_field("audio_sink"),
+            alsa_device=self._get_config_field("alsa_device"),
+            logger=self.logger,
+            on_eos=on_eos,
+            on_error=on_error,
+        )
+        player["internal"]["crossfade"] = engine
+        if player["player"]:
+            try:
+                player["player"].set_state(Gst.State.NULL)
+            except Exception:
+                pass
+            player["player"] = None
+        return engine
+
+    def __on_crossfade_eos(self, player_uuid):
+        """
+        Active track ended without an overlapping successor (or duration unknown).
+        """
+        if player_uuid not in self.players:
+            return
+        self.logger.debug('Crossfade EOS on player "%s"', player_uuid)
+        if not self.__play_next_track(player_uuid):
+            if player_uuid in self.players:
+                self.__send_crossfade_playback_event(player_uuid, force=True)
+
+    def __auto_crossfade_next(self, player_uuid):
+        """
+        Start overlapping transition to the next playlist track when near EOS.
+
+        Playlist index is advanced only after a successful ``crossfade_to``.
+        """
+        if player_uuid not in self.players:
+            return False
+        player = self.players[player_uuid]
+        playlist = player["playlist"]
+        engine = player["internal"].get("crossfade")
+        if not engine or engine.is_crossfading:
+            return False
+
+        if playlist["index"] + 1 >= len(playlist["tracks"]):
+            if not playlist["repeat"]:
+                return False
+            if playlist["shuffle"]:
+                self.shuffle_playlist(player_uuid)
+            next_index = 0
+        else:
+            next_index = playlist["index"] + 1
+
+        next_track = playlist["tracks"][next_index]
+        previous_index = playlist["index"]
+        previous_duration = playlist["duration"]
+        previous_metadata = playlist["metadata"]
+        previous_tags_sent = player["internal"]["tags_sent"]
+
+        playlist["index"] = next_index
+        playlist["duration"] = None
+        playlist["metadata"] = None
+        player["internal"]["tags_sent"] = False
+        try:
+            ok = self.__crossfade_to_track(player_uuid, next_track)
+        except Exception:
+            self.logger.exception(
+                'Auto-crossfade failed for player "%s" track %s',
+                player_uuid,
+                next_track,
+            )
+            ok = False
+        if not ok:
+            playlist["index"] = previous_index
+            playlist["duration"] = previous_duration
+            playlist["metadata"] = previous_metadata
+            player["internal"]["tags_sent"] = previous_tags_sent
+            return False
+        return True
+
+    def __crossfade_to_track(self, player_uuid, track):
+        """
+        Crossfade current playback into ``track``.
+        """
+        player = self.players[player_uuid]
+        engine = self.__ensure_crossfade_engine(player_uuid)
+
+        if Audioplayer._is_filepath(track["resource"]):
+            audio_format = self.__get_file_audio_format(track["resource"])
+            if not audio_format:
+                raise CommandError("Audio file not supported")
+            track["audio_format"] = audio_format
+
+        uri = self.__resource_to_uri(track["resource"])
+        volume = float(player["playlist"]["volume"] / 100.0)
+        player["internal"]["target_volume"] = volume
+        crossfade_ms = self._get_config_field("crossfade_ms")
+
+        try:
+            engine.crossfade_to(uri, crossfade_ms, volume)
+            player["internal"]["last_state"] = Gst.State.PLAYING
+            self.logger.info(
+                'Player "%s" crossfading to %s (%sms)',
+                player_uuid,
+                track,
+                crossfade_ms,
+            )
+            self.__send_crossfade_playback_event(player_uuid, force=True)
+            return True
+        except Exception:
+            self.logger.exception('Error crossfading to track %s on player "%s"', track, player_uuid)
+            return False
+
+    def __send_crossfade_playback_event(self, player_uuid, force=False):
+        """Send playback.update from crossfade engine state."""
+        if player_uuid not in self.players:
+            return
+        player = self.players[player_uuid]
+        engine = player["internal"].get("crossfade")
+        state_name = engine.get_state() if engine else "stopped"
+        state_map = {
+            "playing": Gst.State.PLAYING,
+            "paused": Gst.State.PAUSED,
+            "stopped": Gst.State.NULL,
+        }
+        gst_state = state_map.get(state_name, Gst.State.NULL)
+        if not force and gst_state == player["internal"]["last_state"]:
+            return
+        player["internal"]["last_state"] = gst_state
+
+        if engine and engine.slots.get(engine.active_slot):
+            decode = engine.slots[engine.active_slot]["decode"]
+            try:
+                ok, duration = decode.query_duration(Gst.Format.TIME)
+                if ok and duration > 0:
+                    player["playlist"]["duration"] = int(duration / Gst.SECOND)
+            except Exception:
+                pass
+
+        self.event_playback_update.send(self.__get_playback_info(player_uuid))
+
     def __process_players_messages(self):
         """
         Process all players messages
@@ -297,15 +540,11 @@ class Audioplayer(CleepModule):
                 bus = player["player"].get_bus()
                 message = bus.pop()
                 while message:
-                    self.__process_gstreamer_message(
-                        player_uuid, player["player"], message
-                    )
+                    self.__process_gstreamer_message(player_uuid, player["player"], message)
                     del message
                     message = bus.pop()
             except Exception:
-                self.logger.exception(
-                    'Error processing player "%s" messages', player_uuid
-                )
+                self.logger.exception('Error processing player "%s" messages', player_uuid)
 
     def __process_gstreamer_message(self, player_uuid, player, message):
         """
@@ -322,18 +561,23 @@ class Audioplayer(CleepModule):
             self.logger.debug('Player "%s" EOS: end of stream', player_uuid)
             player.set_state(Gst.State.NULL)
             self.__play_next_track(player_uuid)
-            self.__send_playback_event(player_uuid, player)
+            if player_uuid in self.players and self.players[player_uuid].get("player"):
+                self.__send_playback_event(
+                    player_uuid,
+                    self.players[player_uuid]["player"],
+                    force=True,
+                )
+            elif player_uuid in self.players and self.players[player_uuid]["internal"].get("crossfade"):
+                self.__send_crossfade_playback_event(player_uuid, force=True)
         elif message_type == Gst.MessageType.STATE_CHANGED:
             # only handle messages from playbin itself (src may be unset in tests)
             if getattr(message, "src", None) in (None, player):
                 self.__send_playback_event(player_uuid, player)
         elif message_type == Gst.MessageType.ERROR:
             error, debug = message.parse_error()
-            self.logger.error(
-                'Player "%s" ERROR: error=%s debug=%s', player_uuid, error, debug
-            )
+            self.logger.error('Player "%s" ERROR: error=%s debug=%s', player_uuid, error, debug)
             player.set_state(Gst.State.NULL)
-            self.__send_playback_event(player_uuid, player)
+            self.__send_playback_event(player_uuid, player, force=True)
         elif (
             message_type == Gst.MessageType.TAG
             and player_uuid in self.players
@@ -341,16 +585,15 @@ class Audioplayer(CleepModule):
         ):
             tags = message.parse_tag()
             complete, metadata = self.__get_audio_metadata(tags)
-            self.logger.debug(
-                'Player "%s" TAG [complete=%s]: %s', player_uuid, complete, metadata
-            )
-            if complete:
+            self.logger.debug('Player "%s" TAG [complete=%s]: %s', player_uuid, complete, metadata)
+            if metadata.get("title") or metadata.get("artist") or metadata.get("album"):
                 self.players[player_uuid]["playlist"]["metadata"] = metadata
+            if complete:
                 self.__send_playback_event(player_uuid, player, force=True)
-                self.players[player_uuid]["internal"]["tags_sent"] = complete
+                self.players[player_uuid]["internal"]["tags_sent"] = True
         elif message_type == Gst.MessageType.DURATION_CHANGED:
             self.logger.debug('Player "%s" DURATION_CHANGED', player_uuid)
-            self.__send_playback_event(player_uuid, player)
+            self.__send_playback_event(player_uuid, player, force=True)
 
     def __send_playback_event(self, player_uuid, player, force=False):
         """
@@ -364,19 +607,28 @@ class Audioplayer(CleepModule):
         if player_uuid not in self.players:
             return
 
-        _, current_state, _ = player.get_state(1)
+        player_data = self.players[player_uuid]
+        try:
+            state_info = player.get_state(1)
+            current_state = state_info[1] if isinstance(state_info, (tuple, list)) else state_info
+        except Exception:
+            current_state = player_data["internal"].get("last_state", Gst.State.NULL)
+        if current_state not in self.PLAYER_STATES:
+            current_state = player_data["internal"].get("last_state", Gst.State.NULL)
         if not force and current_state in (
-            self.players[player_uuid]["internal"]["last_state"],
+            player_data["internal"]["last_state"],
             Gst.State.READY,
         ):
             return
-        player_data = self.players[player_uuid]
         player_data["internal"]["last_state"] = current_state
 
-        duration_true, duration = player.query_duration(Gst.Format.TIME)
-        duration = int(duration / 1000000000) if duration_true else None
-        if duration:
-            player_data["playlist"]["duration"] = duration
+        try:
+            duration_true, duration = player.query_duration(Gst.Format.TIME)
+            duration = int(duration / 1000000000) if duration_true else None
+            if duration:
+                player_data["playlist"]["duration"] = duration
+        except Exception:
+            pass
 
         playback_info = self.__get_playback_info(player_uuid)
         self.event_playback_update.send(playback_info)
@@ -464,7 +716,9 @@ class Audioplayer(CleepModule):
                 if bitratetrue:
                     metadata["bitrateavg"] = bitrate
 
-        return metadata["bitrateavg"] is not None, metadata
+        # Bitrate is often missing on streams/files; useful tags are enough.
+        complete = bool(metadata["title"] or metadata["artist"] or metadata["album"])
+        return complete, metadata
 
     def __get_file_audio_format(self, filepath):
         """
@@ -494,7 +748,7 @@ class Audioplayer(CleepModule):
         if urlparse(resource).scheme in ("http", "https"):
             return False
 
-        raise Exception("Resource is invalid (file may not exist)")
+        raise InvalidParameter("Resource is invalid (file may not exist)")
 
     @staticmethod
     def _make_track(resource, audio_format):
@@ -558,6 +812,33 @@ class Audioplayer(CleepModule):
         self._set_config_field("fade_in_ms", fade_in_ms)
         self._set_config_field("fade_out_ms", fade_out_ms)
 
+    def set_crossfade(self, crossfade_ms):
+        """
+        Configure playlist crossfade duration.
+
+        When > 0, track transitions overlap (outgoing fades out while incoming
+        fades in) using the audiomixer engine. When 0, transitions are hard cuts
+        on playbin (existing behaviour).
+
+        Args:
+            crossfade_ms (int): overlap duration in milliseconds (0 disables)
+        """
+        self._check_parameters(
+            [
+                {
+                    "name": "crossfade_ms",
+                    "value": crossfade_ms,
+                    "type": int,
+                    "validator": lambda v: v >= 0,
+                    "message": "crossfade_ms must be >= 0",
+                },
+            ]
+        )
+        self._set_config_field("crossfade_ms", crossfade_ms)
+        if crossfade_ms <= 0:
+            # Drop live engines so playbin can reclaim the audio sink.
+            self.__teardown_all_crossfade_engines()
+
     def add_track(self, player_uuid, resource, audio_format=None, track_index=None):
         """
         Add track in specified player playlist.
@@ -598,20 +879,20 @@ class Audioplayer(CleepModule):
                     "message": f'Audio format "{audio_format}" is not supported',
                 },
                 {
-                    "name": "track_number",
+                    "name": "track_index",
                     "value": track_index,
                     "type": int,
                     "none": True,
+                    "validator": lambda v: v is None or v >= 0,
+                    "message": "track_index must be >= 0",
                 },
             ]
         )
         if not Audioplayer._is_filepath(resource) and not audio_format:
             raise MissingParameter("Url resource must have audio_format specified")
 
-        if (
-            len(self.players[player_uuid]["playlist"]["tracks"])
-            > self.MAX_PLAYLIST_TRACKS
-        ):
+        playlist = self.players[player_uuid]["playlist"]
+        if len(playlist["tracks"]) >= self.MAX_PLAYLIST_TRACKS:
             return False
 
         self.logger.info(
@@ -621,16 +902,15 @@ class Audioplayer(CleepModule):
             track_index,
         )
         track = Audioplayer._make_track(resource, audio_format)
-        track_index = (
-            track_index
-            if track_index is not None
-            else len(self.players[player_uuid]["playlist"]["tracks"])
-        )
-        self.players[player_uuid]["playlist"]["tracks"].insert(track_index, track)
+        track_index = track_index if track_index is not None else len(playlist["tracks"])
+        playlist["tracks"].insert(track_index, track)
+        # Keep "now playing" pointing at the same track when inserting before it.
+        if track_index <= playlist["index"]:
+            playlist["index"] += 1
         self.logger.debug(
             'Player "%s" playlist: %s',
             player_uuid,
-            self.players[player_uuid]["playlist"],
+            playlist,
         )
 
         return True
@@ -659,9 +939,7 @@ class Audioplayer(CleepModule):
         self._check_parameters([{"name": "tracks", "value": tracks, "type": list}])
 
         for track in tracks:
-            if not self.add_track(
-                player_uuid, track["resource"], track["audio_format"]
-            ):
+            if not self.add_track(player_uuid, track["resource"], track["audio_format"]):
                 raise CommandInfo("All tracks were not added (playlist limit reached)")
 
     def remove_track(self, player_uuid, track_index):
@@ -685,26 +963,24 @@ class Audioplayer(CleepModule):
                     "name": "track_index",
                     "value": track_index,
                     "type": int,
-                    "validator": lambda v: 0
-                    <= v
-                    < len(self.players[player_uuid]["playlist"]["tracks"]),
+                    "validator": lambda v: 0 <= v < len(self.players[player_uuid]["playlist"]["tracks"]),
                     "message": "Track index is invalid",
                 },
                 {
                     "name": "track_index",
                     "value": track_index,
                     "type": int,
-                    "validator": lambda v: v
-                    != self.players[player_uuid]["playlist"]["index"],
+                    "validator": lambda v: v != self.players[player_uuid]["playlist"]["index"],
                     "message": "You can't remove current track",
                 },
             ]
         )
 
-        removed_track = self.players[player_uuid]["playlist"]["tracks"].pop(track_index)
-        self.logger.debug(
-            'Player "%s" has track removed: %s', player_uuid, removed_track
-        )
+        playlist = self.players[player_uuid]["playlist"]
+        removed_track = playlist["tracks"].pop(track_index)
+        if track_index < playlist["index"]:
+            playlist["index"] -= 1
+        self.logger.debug('Player "%s" has track removed: %s', player_uuid, removed_track)
 
     def start_playback(
         self,
@@ -721,7 +997,7 @@ class Audioplayer(CleepModule):
         Args:
             resource (str): local filepath or url
             audio_format (str, optional): audio format (mime). Mandatory if resource is an url. Defaults to None.
-            volume (int, optional): player volume. Defaults to 100.
+            volume (int, optional): Playback volume between 1 and 100. Defaults to 100.
             paused (bool, optional): start playback paused. Useful to create player instance in silently. Defaults to False.
             repeat (bool, optional): enable repeat. Defaults to False.
             shuffle (bool, optional): True to shuffle playlist at end of it. Defaults to False.
@@ -773,9 +1049,17 @@ class Audioplayer(CleepModule):
     def __play_track(self, track, player_uuid, volume=None, paused=False):
         """
         Play track on existing playbin (reuses playbin, only changes URI)
+        or on CrossfadeEngine when crossfade is enabled.
         """
         if player_uuid not in self.players:
             raise CommandError(f'Player "{player_uuid}" does not exist')
+
+        if self.__crossfade_enabled():
+            self.__play_track_crossfade(track, player_uuid, volume, paused)
+            return
+
+        # Crossfade was disabled while an engine still held the sink.
+        self.__teardown_crossfade_engine(player_uuid)
 
         player = self.players[player_uuid]
         playbin = player["player"]
@@ -811,9 +1095,7 @@ class Audioplayer(CleepModule):
                 playbin.set_property("volume", target_volume)
                 playbin.set_state(Gst.State.PAUSED)
                 player["internal"]["last_state"] = Gst.State.PAUSED
-                self.logger.info(
-                    'Player "%s" created paused for %s', player_uuid, track
-                )
+                self.logger.info('Player "%s" created paused for %s', player_uuid, track)
             elif fade_in_ms > 0:
                 playbin.set_property("volume", 0.0)
                 playbin.set_state(Gst.State.PLAYING)
@@ -825,9 +1107,43 @@ class Audioplayer(CleepModule):
                 playbin.set_state(Gst.State.PLAYING)
                 player["internal"]["last_state"] = Gst.State.PLAYING
                 self.logger.info('Player "%s" is playing %s', player_uuid, track)
+            self.__send_playback_event(player_uuid, playbin, force=True)
         except Exception as error:
             self.logger.exception("Error playing track %s with %s", track, player_uuid)
             raise error
+
+    def __play_track_crossfade(self, track, player_uuid, volume=None, paused=False):
+        """
+        Play track using CrossfadeEngine (hard start / replace, no overlap).
+        """
+        player = self.players[player_uuid]
+        engine = self.__ensure_crossfade_engine(player_uuid)
+        self.__cancel_fade(player_uuid)
+
+        if Audioplayer._is_filepath(track["resource"]):
+            audio_format = self.__get_file_audio_format(track["resource"])
+            if not audio_format:
+                raise CommandError("Audio file not supported")
+            track["audio_format"] = audio_format
+
+        volume = volume if volume is not None else player["playlist"]["volume"]
+        target_volume = float(volume / 100.0)
+        player["internal"]["target_volume"] = target_volume
+        player["playlist"]["volume"] = volume
+        player["playlist"]["metadata"] = None
+        player["internal"]["tags_sent"] = False
+        player["playlist"]["duration"] = None
+
+        uri = self.__resource_to_uri(track["resource"])
+        engine.play(uri, target_volume)
+        if paused:
+            engine.pause()
+            player["internal"]["last_state"] = Gst.State.PAUSED
+            self.logger.info('Player "%s" created paused (crossfade) for %s', player_uuid, track)
+        else:
+            player["internal"]["last_state"] = Gst.State.PLAYING
+            self.logger.info('Player "%s" is playing %s (crossfade)', player_uuid, track)
+        self.__send_crossfade_playback_event(player_uuid, force=True)
 
     def _get_track_index(self, player_uuid, track):
         """
@@ -836,9 +1152,7 @@ class Audioplayer(CleepModule):
         return next(
             (
                 index
-                for index, atrack in enumerate(
-                    self.players[player_uuid]["playlist"]["tracks"]
-                )
+                for index, atrack in enumerate(self.players[player_uuid]["playlist"]["tracks"])
                 if atrack["resource"] == track["resource"]
             ),
             0,
@@ -950,9 +1264,7 @@ class Audioplayer(CleepModule):
             try:
                 old_playbin.set_state(Gst.State.NULL)
             except Exception:
-                self.logger.exception(
-                    'Unable to stop old playbin before recreate for "%s"', player_uuid
-                )
+                self.logger.exception('Unable to stop old playbin before recreate for "%s"', player_uuid)
         player["player"] = None
         self.__create_playbin(player)
 
@@ -1004,9 +1316,7 @@ class Audioplayer(CleepModule):
             try:
                 playbin.set_property("volume", 0.0)
             except Exception:
-                self.logger.exception(
-                    'Unable to prepare fade-in on player "%s"', player_uuid
-                )
+                self.logger.exception('Unable to prepare fade-in on player "%s"', player_uuid)
                 return self.__recreate_playback(player_uuid, playing=True)
             if not self.__try_set_state(playbin, Gst.State.PLAYING):
                 self.logger.warning(
@@ -1019,17 +1329,13 @@ class Audioplayer(CleepModule):
             return self._get_player_state(Gst.State.PLAYING)
 
         if not self.__try_set_state(playbin, Gst.State.PLAYING):
-            self.logger.warning(
-                'Resume failed for player "%s", recreating playbin', player_uuid
-            )
+            self.logger.warning('Resume failed for player "%s", recreating playbin', player_uuid)
             return self.__recreate_playback(player_uuid, playing=True)
 
         player["internal"]["last_state"] = Gst.State.PLAYING
         return self._get_player_state(Gst.State.PLAYING)
 
-    def pause_playback(
-        self, player_uuid, force_pause=False, force_play=False, volume=None
-    ):
+    def pause_playback(self, player_uuid, force_pause=False, force_play=False, volume=None):
         """
         Toggle pause status for specified player.
         Player stays alive: resume is fast (no playbin rebuild).
@@ -1070,6 +1376,10 @@ class Audioplayer(CleepModule):
             self._set_volume(player_uuid, volume)
 
         player = self.players[player_uuid]
+        engine = player["internal"].get("crossfade")
+        if engine:
+            return self.__pause_playback_crossfade(player_uuid, force_pause, force_play)
+
         playbin = player["player"]
         new_state = Gst.State.PAUSED if force_pause else Gst.State.PLAYING
         if (force_pause and force_play) or (not force_pause and not force_play):
@@ -1077,14 +1387,8 @@ class Audioplayer(CleepModule):
                 _, current_state, _ = playbin.get_state(1)
             else:
                 current_state = player["internal"].get("last_state", Gst.State.NULL)
-            self.logger.debug(
-                "Change player %s state from %s", player_uuid, current_state
-            )
-            new_state = (
-                Gst.State.PAUSED
-                if current_state == Gst.State.PLAYING
-                else Gst.State.PLAYING
-            )
+            self.logger.debug("Change player %s state from %s", player_uuid, current_state)
+            new_state = Gst.State.PAUSED if current_state == Gst.State.PLAYING else Gst.State.PLAYING
 
         self.__cancel_fade(player_uuid)
         fade_out_ms = self._get_config_field("fade_out_ms")
@@ -1129,6 +1433,27 @@ class Audioplayer(CleepModule):
         player["internal"]["last_state"] = Gst.State.PAUSED
         return self._get_player_state(Gst.State.PAUSED)
 
+    def __pause_playback_crossfade(self, player_uuid, force_pause, force_play):
+        """Toggle pause on CrossfadeEngine backend."""
+        player = self.players[player_uuid]
+        engine = player["internal"]["crossfade"]
+        current = engine.get_state()
+        new_paused = force_pause
+        if (force_pause and force_play) or (not force_pause and not force_play):
+            new_paused = current == "playing"
+
+        self.__cancel_fade(player_uuid)
+        if new_paused:
+            engine.pause()
+            player["internal"]["last_state"] = Gst.State.PAUSED
+            self.__send_crossfade_playback_event(player_uuid, force=True)
+            return self._get_player_state(Gst.State.PAUSED)
+
+        engine.resume()
+        player["internal"]["last_state"] = Gst.State.PLAYING
+        self.__send_crossfade_playback_event(player_uuid, force=True)
+        return self._get_player_state(Gst.State.PLAYING)
+
     def stop_playback(self, player_uuid):
         """
         Stop specified player playback and destroy player.
@@ -1157,12 +1482,21 @@ class Audioplayer(CleepModule):
         fade_out_ms = self._get_config_field("fade_out_ms")
         player = self.players[player_uuid]
         playbin = player["player"]
+        engine = player["internal"].get("crossfade")
 
         def do_stop():
             if player_uuid not in self.players:
                 return
-            self.players[player_uuid]["player"].set_state(Gst.State.NULL)
-            self._destroy_player(self.players[player_uuid])
+            current = self.players[player_uuid]
+            if current.get("player"):
+                current["player"].set_state(Gst.State.NULL)
+            crossfade = current["internal"].get("crossfade")
+            if crossfade:
+                try:
+                    crossfade.stop()
+                except Exception:
+                    self.logger.exception('Unable to stop crossfade engine for "%s"', player_uuid)
+            self._destroy_player(current)
             self.event_playback_update.send(
                 {
                     "playeruuid": player_uuid,
@@ -1171,7 +1505,7 @@ class Audioplayer(CleepModule):
             )
 
         self.__cancel_fade(player_uuid)
-        if fade_out_ms > 0 and playbin:
+        if fade_out_ms > 0 and playbin and not engine:
             current_volume = playbin.get_property("volume")
             self.__start_fade(
                 player_uuid,
@@ -1185,10 +1519,10 @@ class Audioplayer(CleepModule):
 
     def play_next_track(self, player_uuid):
         """
-        Play next track in specified player playlist
+        Play next track in specified player playlist.
 
-        If there is no next track in playlist, current player playback is stopped and player is destroyed.
-        You will need to call play command again to create new player.
+        If there is no next track and repeat is off, returns False and keeps
+        the current track playing (player is not destroyed — that happens on EOS).
 
         Args:
             player_uuid (string): player identifier
@@ -1213,9 +1547,7 @@ class Audioplayer(CleepModule):
 
         playlist = self.players[player_uuid]["playlist"]
         if playlist["index"] + 1 >= len(playlist["tracks"]) and not playlist["repeat"]:
-            self.logger.debug(
-                'Player "%s" is already playing last playlist track', player_uuid
-            )
+            self.logger.debug('Player "%s" is already playing last playlist track', player_uuid)
             return False
 
         if not self.__play_next_track(player_uuid):
@@ -1235,11 +1567,14 @@ class Audioplayer(CleepModule):
         playlist["index"] += 1
         playlist["duration"] = None
         next_track = playlist["tracks"][playlist["index"]]
-        self.logger.debug(
-            'Found next track to play on player "%s": %s', player_uuid, next_track
-        )
+        self.logger.debug('Found next track to play on player "%s": %s', player_uuid, next_track)
         try:
-            self.__play_track(next_track, player_uuid)
+            engine = self.players[player_uuid]["internal"].get("crossfade")
+            if self.__crossfade_enabled() and engine and engine.get_state() == "playing" and not engine.is_crossfading:
+                if not self.__crossfade_to_track(player_uuid, next_track):
+                    return False
+            else:
+                self.__play_track(next_track, player_uuid)
         except Exception:
             self.logger.exception("Error playing next track %s", next_track)
             return False
@@ -1261,16 +1596,14 @@ class Audioplayer(CleepModule):
             self.logger.debug('Player "%s" restarts playlist', player_uuid)
             return True
 
-        self.logger.debug(
-            'Player "%s" has no more tracks in playlist, destroy it', player_uuid
-        )
+        self.logger.debug('Player "%s" has no more tracks in playlist, destroy it', player_uuid)
         self._destroy_player(self.players[player_uuid])
         return False
 
     def play_previous_track(self, player_uuid):
         """
-        Play previous track in specified player playlist
-        If there is no previous track, current playback is restarted
+        Play previous track in specified player playlist.
+        If there is no previous track, current playback is restarted.
 
         Args:
             player_uuid (string): player identifier
@@ -1296,10 +1629,10 @@ class Audioplayer(CleepModule):
         playlist = self.players[player_uuid]["playlist"]
         self.logger.debug('Player "%s" playlist: %s', player_uuid, playlist)
         if playlist["index"] == 0:
-            self.logger.debug(
-                'Player "%s" has no previous track in playlist', player_uuid
-            )
-            return False
+            self.logger.debug('Player "%s" has no previous track — restart current', player_uuid)
+            playlist["duration"] = None
+            self.__play_track(playlist["tracks"][0], player_uuid)
+            return True
 
         playlist["index"] -= 1
         playlist["duration"] = None
@@ -1323,28 +1656,18 @@ class Audioplayer(CleepModule):
             self.logger.warning("Cant play track: player %s does not exist", player_uuid)
             return False
         playlist = self.players[player_uuid]["playlist"]
-        if (
-            track_index is None
-            or track_index < 0
-            or track_index >= len(playlist["tracks"])
-        ):
-            self.logger.warning(
-                "Cant play track: invalid track index %s specified", track_index
-            )
+        if track_index is None or track_index < 0 or track_index >= len(playlist["tracks"]):
+            self.logger.warning("Cant play track: invalid track index %s specified", track_index)
             return False
 
         playlist["index"] = track_index
         playlist["duration"] = None
         next_track = playlist["tracks"][playlist["index"]]
-        self.logger.debug(
-            'Found next track to play on player "%s": %s', player_uuid, next_track
-        )
+        self.logger.debug('Found next track to play on player "%s": %s', player_uuid, next_track)
         try:
             self.__play_track(next_track, player_uuid)
         except Exception:
-            self.logger.exception(
-                "Error playing track %s at index %s", next_track, track_index
-            )
+            self.logger.exception("Error playing track %s at index %s", next_track, track_index)
             return False
 
         return True
@@ -1372,9 +1695,7 @@ class Audioplayer(CleepModule):
                     ...
                 ]
         """
-        return [
-            self.__get_playback_info(player["uuid"]) for player in self.players.values()
-        ]
+        return [self.__get_playback_info(player["uuid"]) for player in self.players.values()]
 
     def get_playlist(self, player_uuid):
         """
@@ -1437,14 +1758,17 @@ class Audioplayer(CleepModule):
 
     def _set_volume(self, player_uuid, volume):
         """
-        Set player volume on playbin
+        Set player volume on playbin or crossfade engine
         """
         self.logger.debug("Set player %s volume to %s", player_uuid, volume)
         self.__cancel_fade(player_uuid)
         target = float(volume / 100.0)
         self.players[player_uuid]["internal"]["target_volume"] = target
         self.players[player_uuid]["playlist"]["volume"] = volume
-        if self.players[player_uuid]["player"]:
+        engine = self.players[player_uuid]["internal"].get("crossfade")
+        if engine:
+            engine.set_volume(target)
+        elif self.players[player_uuid]["player"]:
             self.players[player_uuid]["player"].set_property("volume", target)
 
     def set_repeat(self, player_uuid, repeat, shuffle=False):

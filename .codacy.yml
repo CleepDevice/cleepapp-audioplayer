@@ -1,0 +1,30 @@
+---
+# https://docs.codacy.com/repositories-configure/codacy-configuration-file/
+
+exclude_paths:
+  - ".venv/**"
+  - "docs/**"
+  - "**/.pytest_cache/**"
+
+engines:
+  duplication:
+    exclude_paths:
+      - "tests/**"
+  metrics:
+    exclude_paths:
+      - "tests/**"
+  # Keep a Changelog repeats headings; historical bullets vary.
+  markdownlint:
+    exclude_paths:
+      - "CHANGELOG.md"
+  pylint:
+    exclude_paths:
+      - "docs/**"
+      - "tests/**"
+  # AngularJS style (single quotes, 4-space) conflicts with Codacy prettier defaults.
+  eslint:
+    exclude_paths:
+      - "frontend/**"
+  jshint:
+    exclude_paths:
+      - "frontend/**"
