@@ -17,6 +17,8 @@
 
 ### Fixed
 
+- `postinst.json`: drop optional `gstreamer1.0-tools` from apt list (playback deps unchanged); set `apt_timeout: long` for GStreamer installs on slow ARM
+
 - Player dialog: volume slider, shuffle, remove track, and `$ctrl` bindings (legacy `audioplayerCtl` leftovers)
 - Players list subtitle artist/album string concatenation precedence
 - Playlist index drift on `add_track` / `remove_track`; hard cap at `MAX_PLAYLIST_TRACKS`

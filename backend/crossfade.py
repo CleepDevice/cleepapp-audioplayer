@@ -18,7 +18,7 @@ Used by ``Audioplayer`` when ``crossfade_ms > 0``.
 from __future__ import annotations
 
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Optional
 
 import gi
 
@@ -75,7 +75,7 @@ class CrossfadeEngine:
         self.pipeline: Optional[Gst.Pipeline] = None
         self.mixer: Optional[Gst.Element] = None
         self.sink: Optional[Gst.Element] = None
-        self.slots = {
+        self.slots: Dict[str, Optional[Dict[str, Any]]] = {
             self.SLOT_A: None,
             self.SLOT_B: None,
         }
@@ -227,14 +227,21 @@ class CrossfadeEngine:
     def _idle_slot(self) -> str:
         return self.SLOT_B if self.active_slot == self.SLOT_A else self.SLOT_A
 
+    def _require_slot(self, slot_name: str) -> Dict[str, Any]:
+        """Return an initialized slot dict (raises if pipeline was destroyed)."""
+        slot = self.slots.get(slot_name)
+        if not slot:
+            raise RuntimeError(f'Crossfade slot "{slot_name}" is not initialized')
+        return slot
+
     def _set_slot_volume(self, slot_name: str, value: float):
-        slot = self.slots[slot_name]
-        if slot and slot["volume"]:
+        slot = self.slots.get(slot_name)
+        if slot and slot.get("volume"):
             slot["volume"].set_property("volume", max(0.0, float(value)))
 
     def _prepare_slot(self, slot_name: str, uri: str, start_volume: float):
         """Load URI into slot and set initial volume (pipeline may stay PAUSED/PLAYING)."""
-        slot = self.slots[slot_name]
+        slot = self._require_slot(slot_name)
         decode = slot["decode"]
 
         decode.set_state(Gst.State.NULL)
@@ -265,8 +272,8 @@ class CrossfadeEngine:
 
         other = self._idle_slot()
         self._set_slot_volume(other, 0.0)
-        other_slot = self.slots[other]
-        if other_slot["uri"]:
+        other_slot = self.slots.get(other)
+        if other_slot and other_slot.get("uri"):
             other_slot["decode"].set_state(Gst.State.NULL)
             other_slot["uri"] = None
 
@@ -302,7 +309,7 @@ class CrossfadeEngine:
         self._crossfade = {
             "outgoing": outgoing,
             "incoming": incoming,
-            "start_out": self.slots[outgoing]["volume"].get_property("volume"),
+            "start_out": self._require_slot(outgoing)["volume"].get_property("volume"),
             "end_out": 0.0,
             "start_in": 0.0,
             "end_in": self.target_volume,
@@ -356,7 +363,7 @@ class CrossfadeEngine:
         self._set_slot_volume(outgoing, 0.0)
         self._set_slot_volume(incoming, self.target_volume)
 
-        out_slot = self.slots[outgoing]
+        out_slot = self._require_slot(outgoing)
         out_slot["decode"].set_state(Gst.State.NULL)
         out_slot["uri"] = None
         out_slot["linked"] = False
@@ -383,7 +390,9 @@ class CrossfadeEngine:
             float | None: remaining time, or None if unknown
         """
         slot_name = self._crossfade["outgoing"] if self._crossfade else self.active_slot
-        slot = self.slots[slot_name]
+        slot = self.slots.get(slot_name)
+        if not slot:
+            return None
         decode = slot["decode"]
         try:
             ok_d, duration = decode.query_duration(Gst.Format.TIME)
@@ -416,7 +425,9 @@ class CrossfadeEngine:
         if remaining > float(crossfade_ms):
             return False
 
-        slot = self.slots[self.active_slot]
+        slot = self.slots.get(self.active_slot)
+        if not slot:
+            return True
         decode = slot["decode"]
         try:
             ok_d, duration = decode.query_duration(Gst.Format.TIME)
@@ -522,7 +533,8 @@ class CrossfadeEngine:
         """EOS on outgoing during crossfade is expected; otherwise notify caller."""
         src = message.src
         if self.is_crossfading:
-            outgoing = self.slots[self._crossfade["outgoing"]]["decode"]
+            outgoing_slot = self.slots.get(self._crossfade["outgoing"]) if self._crossfade else None
+            outgoing = outgoing_slot.get("decode") if outgoing_slot else None
             if src == outgoing or (src and outgoing and src.get_parent() == outgoing):
                 self._log("debug", "EOS on outgoing slot during crossfade (ignored)")
                 return
@@ -537,8 +549,8 @@ class CrossfadeEngine:
             return
 
         # Ignore EOS from the idle (muted) slot if it still posts one.
-        idle = self.slots[self._idle_slot()]
-        idle_decode = idle["decode"] if idle else None
+        idle = self.slots.get(self._idle_slot())
+        idle_decode = idle.get("decode") if idle else None
         if idle_decode and (src == idle_decode or (src and src.get_parent() == idle_decode)):
             self._log("debug", "EOS on idle slot (ignored)")
             return
