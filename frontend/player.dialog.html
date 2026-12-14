@@ -16,62 +16,14 @@
                 cl-title="Controls" cl-buttons="$ctrl.playerControls"
                 cl-limit="5" cl-meta="{ playerId: $ctrl.selectedPlayerId }"
             ></config-buttons>
-            <config-slider cl-title="Volume" cl-min="0" cl-max="100" cl-model="$ctrl.volume" cl-on-change="$ctrl.onVolumeChange()"></config-slider>
+            <config-slider cl-title="Volume" cl-min="1" cl-max="100" cl-model="$ctrl.volume" cl-on-change="$ctrl.setVolume()"></config-slider>
             <config-checkbox cl-title="Repeat playlist" cl-model="$ctrl.repeat" cl-label="repeat" cl-click="$ctrl.setRepeat()"></config-checkbox>
-            <config-checkbox cl-title="Shuffle playlist" cl-model="$ctrl.shuffle" cl-label="shuffle"></config-checkbox>
+            <config-button
+                cl-title="Shuffle playlist" cl-icon="shuffle" cl-btn-icon="shuffle" cl-btn-label="Shuffle"
+                cl-click="$ctrl.shufflePlaylist()"
+            ></config-button>
 
             <md-list>
-                <!--
-                <md-subheader class="md-no-sticky" style="background-color: #FFFFFF">Controls</md-subheader>
-                <md-list-item>
-                    <md-icon md-svg-icon="chevron-right"></md-icon>
-                    <p>Controls</p>
-                    <md-input-container md-no-float class="md-secondary no-margin" layout="row" layout-align="start center" layout-padding>
-                        <md-button ng-click="audioplayerCtl.previous(audioplayerCtl.selectedPlayerId)" class="md-raised md-primary">
-                            <md-tooltip>Play previous track</md-tooltip>
-                            <md-icon md-svg-icon="skip-previous"></md-icon>
-                        </md-button>
-                        <md-button ng-click="audioplayerCtl.pause(audioplayerCtl.selectedPlayerId)" class="md-raised md-primary">
-                            <md-tooltip>Toggle play/pause</md-tooltip>
-                            <md-icon md-svg-icon="play-pause"></md-icon>
-                        </md-button>
-                        <md-button ng-click="audioplayerCtl.stop(audioplayerCtl.selectedPlayerId)" class="md-raised md-primary">
-                            <md-tooltip>Stop playback</md-tooltip>
-                            <md-icon md-svg-icon="stop"></md-icon>
-                        </md-button>
-                        <md-button ng-click="audioplayerCtl.next(audioplayerCtl.selectedPlayerId)" class="md-raised md-primary">
-                            <md-tooltip>Play next track</md-tooltip>
-                            <md-icon md-svg-icon="skip-next"></md-icon>
-                        </md-button>
-                    </md-input-container>
-                </md-list-item>
-                <md-list-item>
-                    <md-icon md-svg-icon="chevron-right"></md-icon>
-                    <p>Volume</p>
-                    <md-slider flex min="0" max="100" step="5" aria-label="Volume" class="md-primary" md-discrete
-                        ng-model="audioplayerCtl.volume"
-                        ng-model-options="{ debounce: 750 }"
-                        ng-change="audioplayerCtl.setVolume(audioplayerCtl.selectedPlayerId, audioplayerCtl.volume)">
-                </md-list-item>
-                <md-list-item>
-                    <md-icon md-svg-icon="chevron-right"></md-icon>
-                    <p>Repeat playlist</p>
-                    <md-checkbox class="md-secondary"
-                        ng-model="audioplayerCtl.repeat"
-                        ng-change="audioplayerCtl.setRepeat(audioplayerCtl.selectedPlayerId, audioplayerCtl.repeat)"
-                    ></md-checkbox>
-                </md-list-item>
-                <md-list-item>
-                    <md-icon md-svg-icon="chevron-right"></md-icon>
-                    <p>Shuffle playlist</p>
-                    <md-input-container md-no-float class="md-secondary no-margin" layout="row" layout-align="start center" layout-padding>
-                        <md-button ng-click="audioplayerCtl.shufflePlaylist(audioplayerCtl.selectedPlayerId)" class="md-raised md-primary">
-                            <md-icon md-svg-icon="shuffle"></md-icon>
-                        </md-button>
-                    </md-input-container>
-                </md-list-item>
-                -->
-
                 <!-- add track -->
                 <md-subheader class="md-no-sticky" style="background-color: #FFFFFF">Add track to playlist</md-subheader>
                 <md-list-item>
@@ -79,23 +31,23 @@
                     <p>Add track</p>
                     <md-input-container md-no-float class="md-secondary no-margin" layout="row" layout-align="start center" layout-padding>
                         <div class="no-md-error">
-                            <input ng-model="audioplayerCtl.url" placeholder="Stream url" aria-label="Stream url" class="no-margin">
+                            <input ng-model="$ctrl.url" placeholder="Stream url" aria-label="Stream url" class="no-margin">
                         </div>
                     </md-input-container>
                     <md-input-container md-no-float class="md-secondary no-margin" layout="row" layout-align="start center" layout-padding>
-                        <md-select ng-model="audioplayerCtl.selectedFormat" aria-label="Select audio format">
-                            <md-option ng-repeat="format in audioplayerCtl.formats" value="{{ format.value }}">
+                        <md-select ng-model="$ctrl.selectedFormat" aria-label="Select audio format">
+                            <md-option ng-repeat="format in $ctrl.formats" value="{{ format.value }}">
                                 {{ format.label }}
                             </md-option>
                         </md-select>
                     </md-input-container>
                     <md-input-container md-no-float class="md-secondary no-margin" layout="row" layout-align="start center" layout-padding>
                         <div class="no-md-error">
-                            <input ng-model="audioplayerCtl.trackIndex" type="number" placeholder="Track index" aria-label="Track index" class="no-margin" min="0" style="width: 50px;">
+                            <input ng-model="$ctrl.trackIndex" type="number" placeholder="Track index" aria-label="Track index" class="no-margin" min="0" style="width: 50px;">
                         </div>
                     </md-input-container>
                     <md-input-container md-no-float class="md-secondary no-margin" layout="row" layout-align="start center" layout-padding>
-                        <md-button ng-click="audioplayerCtl.addTrack()" class="md-raised md-primary">
+                        <md-button ng-click="$ctrl.addTrack()" class="md-raised md-primary">
                             <md-tooltip>Add track</md-tooltip>
                             <md-icon md-svg-icon="playlist-plus"></md-icon>
                         </md-button>
@@ -104,21 +56,21 @@
 
                 <!-- playlist -->
                 <md-subheader class="md-no-sticky" style="background-color: #FFFFFF">Playlist</md-subheader>
-                <md-list-item ng-repeat="track in audioplayerCtl.audioplayerService.playlist.tracks" class="md-2-line">
-                    <md-icon md-svg-icon="music-note" ng-if="audioplayerCtl.audioplayerService.playlist.index!==$index"></md-icon>
-                    <md-icon md-svg-icon="play" ng-if="audioplayerCtl.audioplayerService.playlist.index===$index"></md-icon>
-                    <div class="md-list-item-text" ng-if="audioplayerCtl.audioplayerService.playlist.index!==$index || !audioplayerCtl.audioplayerService.players[audioplayerCtl.playerIndex].metadata">
+                <md-list-item ng-repeat="track in $ctrl.audioplayerService.playlist.tracks" class="md-2-line">
+                    <md-icon md-svg-icon="music-note" ng-if="$ctrl.audioplayerService.playlist.index!==$index"></md-icon>
+                    <md-icon md-svg-icon="play" ng-if="$ctrl.audioplayerService.playlist.index===$index"></md-icon>
+                    <div class="md-list-item-text" ng-if="$ctrl.audioplayerService.playlist.index!==$index || !$ctrl.getDialogPlayer().metadata">
                         <h3>{{ track.resource }}</h3>
                         <p>{{ track.audio_format }}</p>
                     </div>
-                    <div class="md-list-item-text" ng-if="audioplayerCtl.audioplayerService.playlist.index===$index && audioplayerCtl.audioplayerService.players[audioplayerCtl.playerIndex].metadata">
-                        <h3>{{ audioplayerCtl.audioplayerService.players[audioplayerCtl.playerIndex].metadata.title }}</h3>
+                    <div class="md-list-item-text" ng-if="$ctrl.audioplayerService.playlist.index===$index && $ctrl.getDialogPlayer().metadata">
+                        <h3>{{ $ctrl.getDialogPlayer().metadata.title }}</h3>
                         <p>
-                            {{ audioplayerCtl.audioplayerService.players[audioplayerCtl.playerIndex].metadata.artist || 'no artist' }} - {{ audioplayerCtl.audioplayerService.players[audioplayerCtl.playerIndex].metadata.album || 'no album' }}
+                            {{ $ctrl.getDialogPlayer().metadata.artist || 'no artist' }} - {{ $ctrl.getDialogPlayer().metadata.album || 'no album' }}
                         </p>
                     </div>
                     <div class="md-secondary">
-                        <md-button class="md-raised md-primary" ng-click="audioplayerCtl.removeTrack(audioplayerCtl.selectedPlayerId, $index)">
+                        <md-button class="md-raised md-primary" ng-click="$ctrl.removeTrack($index)" ng-disabled="$ctrl.audioplayerService.playlist.index===$index">
                             <md-tooltip>Remove track from playlist</md-tooltip>
                             <md-icon md-svg-icon="playlist-remove"></md-icon>
                         </md-button>

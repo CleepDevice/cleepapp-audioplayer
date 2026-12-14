@@ -1,13 +1,31 @@
 # CHANGELOG
 
-## [Unreleased]
+## [2.0.0] - 2026-12-14
 
 ### Changed
+
+- Bump to 2.0.0 for Cleep ≥ 0.2.1 delivery
 - Replace postinst/postuninst shell scripts with declarative `scripts/postinst.json` and `scripts/postuninst.json`
+- Add black/isort pre-commit hooks, `.codacy.yml`, `pyproject.toml`, richer `.gitignore`
+- Raise `CommandError` / `InvalidParameter` instead of bare `Exception` for playbin/resource failures
 
 ### Added
+
 - Playlist crossfade via `CrossfadeEngine` (`set_crossfade` / config `crossfade_ms`)
 - UI setting for playlist crossfade duration
+- Config UI success toast after fade / crossfade save
+
+### Fixed
+
+- Player dialog: volume slider, shuffle, remove track, and `$ctrl` bindings (legacy `audioplayerCtl` leftovers)
+- Players list subtitle artist/album string concatenation precedence
+- Playlist index drift on `add_track` / `remove_track`; hard cap at `MAX_PLAYLIST_TRACKS`
+- Playbin track changes force `playback.update` (EOS / duration / new track)
+- Auto-crossfade advances playlist index only after a successful transition; process errors no longer escape the module loop
+- `set_crossfade(0)` tears down live `CrossfadeEngine` instances (frees audio sink)
+- Crossfade: TAG/duration bus handling, short-track guard, freeze fade while paused, incoming EOS advances playlist
+- Players list pause/stop use the clicked player id; volume slider min matches backend (1–100)
+- Metadata completeness no longer requires bitrate; previous on first track restarts current
 
 ## [1.4.0] - 2026-09-11
 
@@ -48,10 +66,9 @@ _ Add volume parameter to pause_playback to change player volume at once
 _ Update event returns internal state instead of Gst state
 
 ### Fixed
-- Fix issue checking parameters of add_tracks command
+_ Fix playlist index overflow when shuffling playlist
 
-## [1.0.0] - 2021-11-26
+## [1.0.0] - 2021-10-12
 
 ### Added
 - First release
-

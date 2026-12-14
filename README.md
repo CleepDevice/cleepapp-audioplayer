@@ -4,6 +4,8 @@ This application implements a generic audio player to allow your device to play 
 
 ![alt text](https://github.com/CleepDevice/cleepapp-audioplayer/raw/master/resources/background.jpg)
 
+Requires Cleep ≥ 0.2.1 (`update` with InstallManifest). Install pulls the GStreamer stack and `python-magic` via `scripts/postinst.json`.
+
 ## Features
 
 * This application does not handle files, it only offers playback capabilities.

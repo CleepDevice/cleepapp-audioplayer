@@ -12,9 +12,9 @@ approach (Rhythmbox, radio engines, GStreamer discourse) is:
 This module owns that dual-channel pipeline and animates the two ``volume``
 elements so outgoing track fades down while incoming fades up.
 
-Not wired into Audioplayer yet: call ``CrossfadeEngine`` from the player when
-``crossfade_ms > 0`` (see README).
+Used by ``Audioplayer`` when ``crossfade_ms > 0``.
 """
+
 from __future__ import annotations
 
 import time
@@ -100,9 +100,10 @@ class CrossfadeEngine:
 
         self.mixer = Gst.ElementFactory.make("audiomixer", "mix")
         if not self.mixer:
-            raise RuntimeError(
-                "Unable to create audiomixer (install gstreamer1.0-plugins-base)"
-            )
+            raise RuntimeError("Unable to create audiomixer (install gstreamer1.0-plugins-base)")
+        # Idle slots stay linked at 0 volume; ignore them so EOS can still flow.
+        if self.mixer.find_property("ignore-inactive-pads"):
+            self.mixer.set_property("ignore-inactive-pads", True)
 
         post_convert = Gst.ElementFactory.make("audioconvert", "post-convert")
         post_resample = Gst.ElementFactory.make("audioresample", "post-resample")
@@ -237,7 +238,12 @@ class CrossfadeEngine:
         decode = slot["decode"]
 
         decode.set_state(Gst.State.NULL)
-        # Drop previous link state; pad-added will re-link
+        # Drop previous decode→convert link so pad-added can re-link cleanly.
+        convert_sink = slot["convert"].get_static_pad("sink")
+        if convert_sink and convert_sink.is_linked():
+            peer = convert_sink.get_peer()
+            if peer:
+                peer.unlink(convert_sink)
         slot["linked"] = False
         slot["uri"] = uri
         decode.set_property("uri", uri)
@@ -315,10 +321,20 @@ class CrossfadeEngine:
     def process(self):
         """
         Advance active crossfade. Call from the module process loop.
+
+        Wall-clock progress is frozen while the pipeline is paused so a mid-fade
+        pause cannot complete the crossfade before resume.
         """
         fade = self._crossfade
         if not fade:
             return
+
+        if self.get_state() == "paused":
+            if "paused_at" not in fade:
+                fade["paused_at"] = time.monotonic()
+            return
+        if "paused_at" in fade:
+            fade["started_at"] += time.monotonic() - fade.pop("paused_at")
 
         now = time.monotonic()
         progress = min(1.0, ((now - fade["started_at"]) * 1000.0) / fade["duration_ms"])
@@ -366,9 +382,7 @@ class CrossfadeEngine:
         Returns:
             float | None: remaining time, or None if unknown
         """
-        slot_name = (
-            self._crossfade["outgoing"] if self._crossfade else self.active_slot
-        )
+        slot_name = self._crossfade["outgoing"] if self._crossfade else self.active_slot
         slot = self.slots[slot_name]
         decode = slot["decode"]
         try:
@@ -387,6 +401,10 @@ class CrossfadeEngine:
         """
         True when active track is close enough to the end to start a crossfade.
 
+        Short tracks (duration ≤ crossfade_ms) only trigger once playback has
+        reached the second half of the track, so they are not burned through
+        immediately at start.
+
         Args:
             crossfade_ms (int): configured crossfade duration
         """
@@ -395,7 +413,23 @@ class CrossfadeEngine:
         remaining = self.remaining_ms()
         if remaining is None:
             return False
-        return remaining <= float(crossfade_ms)
+        if remaining > float(crossfade_ms):
+            return False
+
+        slot = self.slots[self.active_slot]
+        decode = slot["decode"]
+        try:
+            ok_d, duration = decode.query_duration(Gst.Format.TIME)
+            ok_p, position = decode.query_position(Gst.Format.TIME)
+        except Exception:
+            return True
+        if not ok_d or not ok_p or duration <= 0:
+            return True
+        duration_ms = duration / Gst.MSECOND
+        position_ms = position / Gst.MSECOND
+        # Enter the end window (half track if shorter than configured crossfade).
+        window_ms = min(float(crossfade_ms), duration_ms * 0.5)
+        return position_ms >= (duration_ms - window_ms)
 
     def set_volume(self, volume: float):
         """Set target volume; applies immediately on active slot if not crossfading."""
@@ -427,6 +461,15 @@ class CrossfadeEngine:
     def destroy(self):
         """Release pipeline resources."""
         self.stop()
+        if self.mixer:
+            for slot in self.slots.values():
+                if not slot or not slot.get("mixer_pad"):
+                    continue
+                try:
+                    self.mixer.release_request_pad(slot["mixer_pad"])
+                except Exception:
+                    pass
+                slot["mixer_pad"] = None
         if self.pipeline:
             self.pipeline.set_state(Gst.State.NULL)
         self.pipeline = None
@@ -483,15 +526,27 @@ class CrossfadeEngine:
             if src == outgoing or (src and outgoing and src.get_parent() == outgoing):
                 self._log("debug", "EOS on outgoing slot during crossfade (ignored)")
                 return
-            # EOS on incoming mid-fade: finish fade early
+            # Incoming short/failed mid-fade: finish overlap then advance playlist.
             self._finish_crossfade()
-            return
-
-        active_decode = self.slots[self.active_slot]["decode"]
-        if src == active_decode or (src and src.get_name().startswith("decode-")):
-            self._log("debug", "EOS on active slot")
+            self._log("debug", "EOS on incoming during crossfade — notifying on_eos")
             if self.on_eos:
                 try:
                     self.on_eos()
                 except Exception:
                     self._log("exception", "on_eos failed")
+            return
+
+        # Ignore EOS from the idle (muted) slot if it still posts one.
+        idle = self.slots[self._idle_slot()]
+        idle_decode = idle["decode"] if idle else None
+        if idle_decode and (src == idle_decode or (src and src.get_parent() == idle_decode)):
+            self._log("debug", "EOS on idle slot (ignored)")
+            return
+
+        # Accept decode, sink, mixer or pipeline-level EOS (device-dependent).
+        self._log("debug", "EOS on active playback (src=%s)", getattr(src, "get_name", lambda: src)())
+        if self.on_eos:
+            try:
+                self.on_eos()
+            except Exception:
+                self._log("exception", "on_eos failed")
