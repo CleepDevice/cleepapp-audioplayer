@@ -380,6 +380,7 @@ class CrossfadeEngine:
 
     @property
     def is_crossfading(self) -> bool:
+        """True while a crossfade animation is in progress."""
         return self._crossfade is not None
 
     def remaining_ms(self) -> Optional[float]:
@@ -449,10 +450,12 @@ class CrossfadeEngine:
             self._set_slot_volume(self.active_slot, self.target_volume)
 
     def pause(self):
+        """Pause the mixer pipeline."""
         if self.pipeline:
             self.pipeline.set_state(Gst.State.PAUSED)
 
     def resume(self):
+        """Resume the mixer pipeline."""
         if self.pipeline:
             self.pipeline.set_state(Gst.State.PLAYING)
 

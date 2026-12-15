@@ -210,7 +210,6 @@ class Audioplayer(CleepModule):
 
         player["player"] = playbin
 
-    # pylint: disable=R0201
     def _destroy_player(self, player):
         """
         Set player destroy flag to True to perform safe player deletion during
@@ -470,15 +469,15 @@ class Audioplayer(CleepModule):
         playlist["metadata"] = None
         player["internal"]["tags_sent"] = False
         try:
-            ok = self.__crossfade_to_track(player_uuid, next_track)
+            succeeded = self.__crossfade_to_track(player_uuid, next_track)
         except Exception:
             self.logger.exception(
                 'Auto-crossfade failed for player "%s" track %s',
                 player_uuid,
                 next_track,
             )
-            ok = False
-        if not ok:
+            succeeded = False
+        if not succeeded:
             playlist["index"] = previous_index
             playlist["duration"] = previous_duration
             playlist["metadata"] = previous_metadata
@@ -539,8 +538,8 @@ class Audioplayer(CleepModule):
         if engine and engine.slots.get(engine.active_slot):
             decode = engine.slots[engine.active_slot]["decode"]
             try:
-                ok, duration = decode.query_duration(Gst.Format.TIME)
-                if ok and duration > 0:
+                has_duration, duration = decode.query_duration(Gst.Format.TIME)
+                if has_duration and duration > 0:
                     player["playlist"]["duration"] = int(duration / Gst.SECOND)
             except Exception:
                 pass
@@ -775,7 +774,12 @@ class Audioplayer(CleepModule):
         Return mime types currently playable (core + installed optional packs).
 
         Returns:
-            list: audio mime types
+            list: currently playable audio mime types::
+
+                [
+                    mime (str): e.g. "audio/mpeg", "audio/ogg", "audio/flac",
+                    ...
+                ]
         """
         formats = list(Audioplayer.CORE_AUDIO_FORMATS)
         for pack in Audioplayer.CODEC_PACKS.values():
@@ -849,7 +853,15 @@ class Audioplayer(CleepModule):
             pack_name (str): pack key (e.g. "good")
 
         Returns:
-            dict: current install status
+            dict: install job status::
+
+                {
+                    processing (bool): True while apt install is running,
+                    pack (str|None): pack name being installed,
+                    progress (int): 0-100,
+                    failed (bool): True if last install failed,
+                    message (str|None): status or error message,
+                }
 
         Raises:
             InvalidParameter: unknown pack
@@ -918,8 +930,7 @@ class Audioplayer(CleepModule):
             )
             if update.get("returncode") != 0 or update.get("killed"):
                 raise CommandError(
-                    "apt-get update failed (killed=%s, rc=%s)"
-                    % (update.get("killed"), update.get("returncode"))
+                    f"apt-get update failed (killed={update.get('killed')}, rc={update.get('returncode')})"
                 )
 
             self._codec_install.update(
@@ -929,14 +940,13 @@ class Audioplayer(CleepModule):
                 }
             )
             install = console.command(
-                "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends %s"
-                % pack["package"],
+                "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
+                f"{pack['package']}",
                 timeout=float(Audioplayer.APT_CODEC_TIMEOUT),
             )
             if install.get("returncode") != 0 or install.get("killed"):
                 raise CommandError(
-                    "apt-get install failed (killed=%s, rc=%s)"
-                    % (install.get("killed"), install.get("returncode"))
+                    f"apt-get install failed (killed={install.get('killed')}, rc={install.get('returncode')})"
                 )
 
             self._codec_install.update(
@@ -1440,7 +1450,7 @@ class Audioplayer(CleepModule):
 
         if wait_ret == Gst.StateChangeReturn.FAILURE:
             return False
-        if current == state or pending == state:
+        if state in (current, pending):
             return True
         # Stuck in NULL/READY while requesting PLAYING/PAUSED => failure
         if current in (Gst.State.NULL, Gst.State.READY) and state in (
@@ -1565,7 +1575,8 @@ class Audioplayer(CleepModule):
         Args:
             player_uuid (string): player identifier
             force_pause (bool, optional): force pause. Defaults to False.
-            force_play (bool, optional): force play. If both force_pause and force_play are True it toggles current state. Defaults to False.
+            force_play (bool, optional): force play. If both force_pause and force_play
+                are True it toggles current state. Defaults to False.
             volume (int, optional): if specified set player volume. Defaults to None.
 
         Returns:
