@@ -10,12 +10,7 @@ function($rootScope, cleepService, toast, audioplayerService, $mdDialog) {
     var audioplayerConfigController = function($scope) {
         var self = this;
         self.audioplayerService = audioplayerService;
-        self.formats = [
-            { label: 'mp3', value: 'audio/mpeg' },
-            { label: 'aac', value: 'audio/aac' },
-            { label: 'ogg', value: 'audio/ogg' },
-            { label: 'flac', value: 'audio/flac' },
-        ];
+        self.formats = [];
         self.selectedFormat = 'audio/mpeg';
         self.url = '';
         self.trackIndex = 0;
@@ -27,10 +22,20 @@ function($rootScope, cleepService, toast, audioplayerService, $mdDialog) {
         self.fadeInMs = 0;
         self.fadeOutMs = 0;
         self.crossfadeMs = 0;
+        self.codecPacks = [];
+        self.codecInstall = {
+            processing: false,
+            pack: null,
+            progress: 0,
+            failed: false,
+            message: null,
+        };
+        self._codecPoll = null;
 
         self.$onInit = function() {
             cleepService.getModuleConfig('audioplayer');
             audioplayerService.refreshPlayers();
+            self.refreshCodecPacks();
             self.playerControls = [
                 { icon: 'skip-previous', tooltip: 'Play previous track', click: self.previous },
                 { icon: 'play-pause', tooltip: 'Toggle play/pause', click: self.pause },
@@ -38,6 +43,88 @@ function($rootScope, cleepService, toast, audioplayerService, $mdDialog) {
                 { icon: 'skip-next', tooltip: 'Play next track', click: self.next },
             ];
         };
+
+        self._formatLabel = function(mime) {
+            const labels = {
+                'audio/mpeg': 'mp3',
+                'audio/ogg': 'ogg',
+                'audio/flac': 'flac',
+                'audio/aac': 'aac',
+            };
+            return labels[mime] || mime;
+        };
+
+        self._applyCodecPacks = function(data) {
+            self.codecPacks = data.packs || [];
+            self.codecInstall = data.install || self.codecInstall;
+            self.formats = (data.formats || []).map((mime) => ({
+                label: self._formatLabel(mime),
+                value: mime,
+            }));
+            if (!self.formats.find((item) => item.value === self.selectedFormat) && self.formats.length) {
+                self.selectedFormat = self.formats[0].value;
+            }
+        };
+
+        self.refreshCodecPacks = function() {
+            return audioplayerService.getCodecPacks()
+                .then((response) => {
+                    if (response && response.error) {
+                        return;
+                    }
+                    self._applyCodecPacks(response.data || {});
+                    if (self.codecInstall.processing) {
+                        self._startCodecPoll();
+                    }
+                });
+        };
+
+        self._stopCodecPoll = function() {
+            if (self._codecPoll) {
+                clearInterval(self._codecPoll);
+                self._codecPoll = null;
+            }
+        };
+
+        self._startCodecPoll = function() {
+            if (self._codecPoll) {
+                return;
+            }
+            self._codecPoll = setInterval(() => {
+                audioplayerService.getCodecPackInstallStatus()
+                    .then((response) => {
+                        if (response && response.error) {
+                            return;
+                        }
+                        self.codecInstall = response.data || self.codecInstall;
+                        if (!self.codecInstall.processing) {
+                            self._stopCodecPoll();
+                            if (self.codecInstall.failed) {
+                                toast.error(self.codecInstall.message || 'Codec install failed');
+                            } else {
+                                toast.success(self.codecInstall.message || 'Codec pack installed');
+                            }
+                            self.refreshCodecPacks();
+                        }
+                    });
+            }, 2000);
+        };
+
+        self.installCodecPack = function(packName) {
+            audioplayerService.installCodecPack(packName)
+                .then((response) => {
+                    if (response && response.error) {
+                        toast.error((response.message) || 'Unable to start codec install');
+                        return;
+                    }
+                    self.codecInstall = response.data || self.codecInstall;
+                    self._startCodecPoll();
+                });
+        };
+
+        $scope.$on('$destroy', function() {
+            self._stopCodecPoll();
+        });
 
         self.saveFade = function() {
             audioplayerService.setFade(Number(self.fadeInMs) || 0, Number(self.fadeOutMs) || 0)

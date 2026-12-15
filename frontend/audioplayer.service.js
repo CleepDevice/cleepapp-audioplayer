@@ -80,6 +80,20 @@ function($rootScope, rpcService) {
         });
     };
 
+    self.getCodecPacks = function() {
+        return rpcService.sendCommand('get_codec_packs', 'audioplayer');
+    };
+
+    self.getCodecPackInstallStatus = function() {
+        return rpcService.sendCommand('get_codec_pack_install_status', 'audioplayer');
+    };
+
+    self.installCodecPack = function(packName) {
+        return rpcService.sendCommand('install_codec_pack', 'audioplayer', {
+            pack_name: packName,
+        });
+    };
+
     self.shufflePlaylist = function(playerId, repeat) {
         return rpcService.sendCommand('shuffle_playlist', 'audioplayer', {
             player_uuid: playerId,

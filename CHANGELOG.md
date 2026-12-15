@@ -8,16 +8,19 @@
 - Replace postinst/postuninst shell scripts with declarative `scripts/postinst.json` and `scripts/postuninst.json`
 - Add black/isort pre-commit hooks, `.codacy.yml`, `pyproject.toml`, richer `.gitignore`
 - Raise `CommandError` / `InvalidParameter` instead of bare `Exception` for playbin/resource failures
+- Default apt deps slimmed to MP3 core: `python3-gst-1.0`, `plugins-base`, `plugins-ugly`, `gstreamer1.0-alsa` (drop `plugins-good` / `plugins-bad` from postinst)
+- Supported formats follow installed packs: MP3+Ogg by default; FLAC when `plugins-good` is installed
 
 ### Added
 
 - Playlist crossfade via `CrossfadeEngine` (`set_crossfade` / config `crossfade_ms`)
 - UI setting for playlist crossfade duration
 - Config UI success toast after fade / crossfade save
+- Optional codec pack install (`plugins-good` / FLAC) from config UI with progress (`get_codec_packs`, `install_codec_pack`)
 
 ### Fixed
 
-- `postinst.json`: drop optional `gstreamer1.0-tools` from apt list (playback deps unchanged); set `apt_timeout: long` for GStreamer installs on slow ARM
+- `postinst.json`: drop optional `gstreamer1.0-tools` from apt list; set `apt_timeout: long` for GStreamer installs on slow ARM
 
 - Player dialog: volume slider, shuffle, remove track, and `$ctrl` bindings (legacy `audioplayerCtl` leftovers)
 - Players list subtitle artist/album string concatenation precedence

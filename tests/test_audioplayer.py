@@ -3710,6 +3710,228 @@ class TestAudioplayer(unittest.TestCase):
         engine.crossfade_to.assert_called()
 
 
+class TestAudioplayerCodecPacks(unittest.TestCase):
+    def setUp(self):
+        logging.basicConfig(
+            level=LOG_LEVEL,
+            format="%(asctime)s %(name)s:%(lineno)d %(levelname)s : %(message)s",
+        )
+        self.session = session.TestSession(self)
+
+    def tearDown(self):
+        self.session.clean()
+
+    def init(self, start=True):
+        self.module = self.session.setup(Audioplayer)
+        if start:
+            self.session.start_module(self.module)
+
+    def test_get_supported_audio_formats_core_only(self):
+        self.init()
+        self.module._is_apt_package_installed = Mock(return_value=False)
+
+        formats = self.module.get_supported_audio_formats()
+
+        self.assertEqual(formats, ["audio/mpeg", "audio/ogg"])
+
+    def test_get_supported_audio_formats_with_good_pack(self):
+        self.init()
+        self.module._is_apt_package_installed = Mock(return_value=True)
+
+        formats = self.module.get_supported_audio_formats()
+
+        self.assertIn("audio/mpeg", formats)
+        self.assertIn("audio/flac", formats)
+
+    def test_get_codec_packs(self):
+        self.init()
+        self.module._is_apt_package_installed = Mock(return_value=False)
+
+        result = self.module.get_codec_packs()
+
+        self.assertEqual(len(result["packs"]), 1)
+        self.assertEqual(result["packs"][0]["name"], "good")
+        self.assertFalse(result["packs"][0]["installed"])
+        self.assertEqual(result["formats"], ["audio/mpeg", "audio/ogg"])
+        self.assertFalse(result["install"]["processing"])
+
+    def test_install_codec_pack_unknown(self):
+        self.init()
+
+        with self.assertRaises(InvalidParameter):
+            self.module.install_codec_pack("bad")
+
+    def test_install_codec_pack_already_installed(self):
+        self.init()
+        self.module._is_apt_package_installed = Mock(return_value=True)
+
+        with self.assertRaises(CommandInfo) as cm:
+            self.module.install_codec_pack("good")
+        self.assertIn("already installed", str(cm.exception))
+
+    def test_install_codec_pack_already_processing(self):
+        self.init()
+        self.module._is_apt_package_installed = Mock(return_value=False)
+        self.module._codec_install["processing"] = True
+
+        with self.assertRaises(CommandInfo) as cm:
+            self.module.install_codec_pack("good")
+        self.assertIn("already in progress", str(cm.exception))
+
+    def test_install_codec_pack_starts_task(self):
+        self.init()
+        self.module._is_apt_package_installed = Mock(return_value=False)
+        task = Mock()
+        self.module.task_factory.create_task = Mock(return_value=task)
+
+        status = self.module.install_codec_pack("good")
+
+        self.assertTrue(status["processing"])
+        self.assertEqual(status["pack"], "good")
+        self.assertEqual(status["progress"], 5)
+        task.start.assert_called()
+        self.module.task_factory.create_task.assert_called()
+
+    def test_get_codec_pack_install_status(self):
+        self.init()
+        self.module._codec_install = {
+            "processing": True,
+            "pack": "good",
+            "progress": 45,
+            "failed": False,
+            "message": "Installing...",
+        }
+
+        status = self.module.get_codec_pack_install_status()
+
+        self.assertEqual(status["progress"], 45)
+        self.assertIsNot(status, self.module._codec_install)
+
+    @patch("backend.audioplayer.Console")
+    def test__is_apt_package_installed_true(self, console_cls):
+        self.init()
+        console = Mock()
+        console.command.return_value = {
+            "returncode": 0,
+            "killed": False,
+            "stdout": ["install ok installed"],
+            "stderr": [],
+        }
+        console_cls.return_value = console
+
+        self.assertTrue(Audioplayer._is_apt_package_installed("gstreamer1.0-plugins-good"))
+
+    @patch("backend.audioplayer.Console")
+    def test__is_apt_package_installed_false(self, console_cls):
+        self.init()
+        console = Mock()
+        console.command.return_value = {
+            "returncode": 1,
+            "killed": False,
+            "stdout": [],
+            "stderr": [],
+        }
+        console_cls.return_value = console
+
+        self.assertFalse(Audioplayer._is_apt_package_installed("missing-pkg"))
+
+    @patch("backend.audioplayer.Console")
+    def test__install_codec_pack_task_success(self, console_cls):
+        self.init()
+        console = Mock()
+        console.command.side_effect = [
+            {"returncode": 0, "killed": False, "stdout": [], "stderr": []},
+            {"returncode": 0, "killed": False, "stdout": [], "stderr": []},
+        ]
+        console_cls.return_value = console
+        self.module._codec_install = {
+            "processing": True,
+            "pack": "good",
+            "progress": 5,
+            "failed": False,
+            "message": "Installing...",
+        }
+
+        self.module._install_codec_pack_task("good")
+
+        self.assertFalse(self.module._codec_install["processing"])
+        self.assertFalse(self.module._codec_install["failed"])
+        self.assertEqual(self.module._codec_install["progress"], 100)
+        self.assertEqual(console.command.call_count, 2)
+
+    @patch("backend.audioplayer.Console")
+    def test__install_codec_pack_task_update_failed(self, console_cls):
+        self.init()
+        console = Mock()
+        console.command.return_value = {
+            "returncode": 1,
+            "killed": False,
+            "stdout": [],
+            "stderr": ["boom"],
+        }
+        console_cls.return_value = console
+        self.module._codec_install = {
+            "processing": True,
+            "pack": "good",
+            "progress": 5,
+            "failed": False,
+            "message": "Installing...",
+        }
+
+        self.module._install_codec_pack_task("good")
+
+        self.assertFalse(self.module._codec_install["processing"])
+        self.assertTrue(self.module._codec_install["failed"])
+        self.assertIn("apt-get update failed", self.module._codec_install["message"])
+
+    @patch("backend.audioplayer.Console")
+    def test__install_codec_pack_task_install_failed(self, console_cls):
+        self.init()
+        console = Mock()
+        console.command.side_effect = [
+            {"returncode": 0, "killed": False, "stdout": [], "stderr": []},
+            {"returncode": 100, "killed": True, "stdout": [], "stderr": []},
+        ]
+        console_cls.return_value = console
+        self.module._codec_install = {
+            "processing": True,
+            "pack": "good",
+            "progress": 5,
+            "failed": False,
+            "message": "Installing...",
+        }
+
+        self.module._install_codec_pack_task("good")
+
+        self.assertTrue(self.module._codec_install["failed"])
+        self.assertIn("apt-get install failed", self.module._codec_install["message"])
+
+    def test__install_codec_pack_task_unknown_pack(self):
+        self.init()
+        self.module._codec_install = {
+            "processing": True,
+            "pack": "nope",
+            "progress": 5,
+            "failed": False,
+            "message": "Installing...",
+        }
+
+        self.module._install_codec_pack_task("nope")
+
+        self.assertTrue(self.module._codec_install["failed"])
+        self.assertIn("Unknown codec pack", self.module._codec_install["message"])
+
+    @patch("backend.audioplayer.magic.from_file", return_value="audio/flac")
+    def test__get_file_audio_format_requires_good_pack(self, _mock_magic):
+        self.init()
+        self.module._is_apt_package_installed = Mock(return_value=False)
+
+        self.assertIsNone(self.module._Audioplayer__get_file_audio_format("/a.flac"))
+
+        self.module._is_apt_package_installed = Mock(return_value=True)
+        self.assertEqual(self.module._Audioplayer__get_file_audio_format("/a.flac"), "audio/flac")
+
+
 class TestAudioplayerPlaybackUpdateEvent(unittest.TestCase):
     def setUp(self):
         logging.basicConfig(

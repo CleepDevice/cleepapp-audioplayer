@@ -4,7 +4,7 @@ This application implements a generic audio player to allow your device to play 
 
 ![alt text](https://github.com/CleepDevice/cleepapp-audioplayer/raw/master/resources/background.jpg)
 
-Requires Cleep ≥ 0.2.1 (`update` with InstallManifest). Install pulls the GStreamer stack and `python-magic` via `scripts/postinst.json`.
+Requires Cleep ≥ 0.2.1 (`update` with InstallManifest). Install pulls a **minimal** GStreamer stack (MP3/Ogg) and `python-magic` via `scripts/postinst.json`. Extra formats can be installed later from the config UI.
 
 ## Features
 
@@ -16,10 +16,14 @@ Requires Cleep ≥ 0.2.1 (`update` with InstallManifest). Install pulls the GStr
 * Pause keeps the player alive for fast resume (stop destroys it)
 * Optional fade-in / fade-out
 * Optional playlist crossfade (`crossfade_ms`): overlapping track transitions via audiomixer
+* Optional codec packs (e.g. `plugins-good` for FLAC) installable from the config page
 
 ### Supported formats
 
-Mp3, ogg, aac and flac formats are supported through GStreamer playbin.
+By default: **MP3** and **Ogg** (GStreamer `plugins-base` + `plugins-ugly`).
+
+Optional: **FLAC** (and related good plugins) via the **Extended formats** codec pack in the config UI (`gstreamer1.0-plugins-good`).
+
 For more information take a look at [Gstreamer](https://gstreamer.freedesktop.org/) website.
 
 ### Crossfade

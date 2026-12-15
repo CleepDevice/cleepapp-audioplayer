@@ -19,6 +19,7 @@ from cleep.exception import (
     InvalidParameter,
     MissingParameter,
 )
+from cleep.libs.internals.console import Console
 from gi.repository import Gst
 
 from .crossfade import CrossfadeEngine
@@ -42,7 +43,7 @@ class Audioplayer(CleepModule):
     MODULE_LONGDESCRIPTION = (
         "This application provides a common way to play audio media on your device.<br>"
         "Application features: <ul>"
-        "<li>Play most used audio formats (mp3, flac, ogg and aac)</li>"
+        "<li>Play MP3 and Ogg out of the box; install optional codecs for FLAC and more</li>"
         "<li>Play local file and remote streams</li>"
         "<li>Read audio metadata when available</li>"
         "<li>Implement minimalist player playlist</li>"
@@ -68,18 +69,27 @@ class Audioplayer(CleepModule):
         "crossfade_ms": 0,  # 0 disables; overlapping track transition duration
     }
 
-    # Supported audio formats (mime). playbin decodes them; list is used for validation.
-    SUPPORTED_AUDIO_FORMATS = [
+    # Core formats shipped with postinst (plugins-base + plugins-ugly).
+    CORE_AUDIO_FORMATS = [
         "audio/mpeg",
-        "audio/flac",
         "audio/ogg",
-        "audio/x-hx-aac-adts",
-        "audio/x-hx-aac-adif",
-        "audio/aac",
     ]
-    # Backward-compatible alias used by older callers/tests
-    AUDIO_PIPELINE_ELEMENTS = {fmt: True for fmt in SUPPORTED_AUDIO_FORMATS}
+    # Optional formats enabled when the matching codec pack is installed.
+    CODEC_PACKS = {
+        "good": {
+            "package": "gstreamer1.0-plugins-good",
+            "label": "Extended formats",
+            "description": "FLAC and other common formats (GStreamer plugins-good)",
+            "formats": ["audio/flac"],
+        },
+    }
+    # Union of every format this app can ever accept (core + optional packs).
+    ALL_AUDIO_FORMATS = CORE_AUDIO_FORMATS + [fmt for pack in CODEC_PACKS.values() for fmt in pack["formats"]]
+    # Backward-compatible aliases (static snapshot; prefer get_supported_audio_formats()).
+    SUPPORTED_AUDIO_FORMATS = list(ALL_AUDIO_FORMATS)
+    AUDIO_PIPELINE_ELEMENTS = {fmt: True for fmt in ALL_AUDIO_FORMATS}
 
+    APT_CODEC_TIMEOUT = 3600  # seconds; plugins-good is lighter than full GStreamer stack
     MAX_PLAYLIST_TRACKS = 20
 
     # playbin flags: AUDIO | SOFT_VOLUME (enables playbin volume property)
@@ -112,6 +122,14 @@ class Audioplayer(CleepModule):
         #   }
         self.players = {}
         self.event_playback_update = self._get_event("audioplayer.playback.update")
+        self._codec_install = {
+            "processing": False,
+            "pack": None,
+            "progress": 0,
+            "failed": False,
+            "message": None,
+        }
+        self._codec_install_task = None
 
     def _configure(self):
         """
@@ -726,7 +744,7 @@ class Audioplayer(CleepModule):
         """
         try:
             mime = magic.from_file(filepath, mime=True)
-            return mime if mime in self.SUPPORTED_AUDIO_FORMATS else None
+            return mime if mime in self.get_supported_audio_formats() else None
         except Exception:
             self.logger.exception("Error getting file format")
             return None
@@ -735,7 +753,210 @@ class Audioplayer(CleepModule):
         """
         Return True if audio format is supported (None allowed)
         """
-        return audio_format is None or audio_format in self.SUPPORTED_AUDIO_FORMATS
+        return audio_format is None or audio_format in self.get_supported_audio_formats()
+
+    @staticmethod
+    def _is_apt_package_installed(package_name):
+        """
+        Return True if Debian package is installed.
+        """
+        console = Console()
+        resp = console.command(
+            ["dpkg-query", "-W", "-f=${Status}", package_name],
+            timeout=10.0,
+        )
+        if resp.get("returncode") != 0 or resp.get("killed"):
+            return False
+        status = " ".join(resp.get("stdout") or []).strip().lower()
+        return status.startswith("install ok installed")
+
+    def get_supported_audio_formats(self):
+        """
+        Return mime types currently playable (core + installed optional packs).
+
+        Returns:
+            list: audio mime types
+        """
+        formats = list(Audioplayer.CORE_AUDIO_FORMATS)
+        for pack in Audioplayer.CODEC_PACKS.values():
+            if self._is_apt_package_installed(pack["package"]):
+                formats.extend(pack["formats"])
+        return formats
+
+    def get_codec_packs(self):
+        """
+        Return optional codec packs and install status.
+
+        Returns:
+            dict: packs info::
+
+                {
+                    packs (list): [
+                        {
+                            name (str),
+                            label (str),
+                            description (str),
+                            package (str),
+                            formats (list),
+                            installed (bool),
+                        },
+                        ...
+                    ],
+                    formats (list): currently supported mime types,
+                    install (dict): current install job status (see get_codec_pack_install_status),
+                }
+        """
+        packs = []
+        for name, pack in Audioplayer.CODEC_PACKS.items():
+            packs.append(
+                {
+                    "name": name,
+                    "label": pack["label"],
+                    "description": pack["description"],
+                    "package": pack["package"],
+                    "formats": list(pack["formats"]),
+                    "installed": self._is_apt_package_installed(pack["package"]),
+                }
+            )
+        return {
+            "packs": packs,
+            "formats": self.get_supported_audio_formats(),
+            "install": self.get_codec_pack_install_status(),
+        }
+
+    def get_codec_pack_install_status(self):
+        """
+        Return optional codec pack install job status.
+
+        Returns:
+            dict: status::
+
+                {
+                    processing (bool),
+                    pack (str|None),
+                    progress (int): 0-100,
+                    failed (bool),
+                    message (str|None),
+                }
+        """
+        return dict(self._codec_install)
+
+    def install_codec_pack(self, pack_name):
+        """
+        Start asynchronous install of an optional codec pack (apt).
+
+        Args:
+            pack_name (str): pack key (e.g. "good")
+
+        Returns:
+            dict: current install status
+
+        Raises:
+            InvalidParameter: unknown pack
+            CommandInfo: install already running or pack already installed
+        """
+        self._check_parameters(
+            [
+                {
+                    "name": "pack_name",
+                    "value": pack_name,
+                    "type": str,
+                    "validator": lambda v: v in Audioplayer.CODEC_PACKS,
+                    "message": f'Unknown codec pack "{pack_name}"',
+                },
+            ]
+        )
+        if self._codec_install["processing"]:
+            raise CommandInfo("A codec pack installation is already in progress")
+
+        pack = Audioplayer.CODEC_PACKS[pack_name]
+        if self._is_apt_package_installed(pack["package"]):
+            raise CommandInfo(f'Codec pack "{pack_name}" is already installed')
+
+        self._codec_install = {
+            "processing": True,
+            "pack": pack_name,
+            "progress": 5,
+            "failed": False,
+            "message": f'Installing "{pack["label"]}"...',
+        }
+        self._codec_install_task = self.task_factory.create_task(
+            None,
+            self._install_codec_pack_task,
+            task_args=[pack_name],
+        )
+        self._codec_install_task.start()
+        return self.get_codec_pack_install_status()
+
+    def _install_codec_pack_task(self, pack_name):
+        """
+        Background apt install for an optional codec pack.
+        """
+        pack = Audioplayer.CODEC_PACKS.get(pack_name)
+        if not pack:
+            self._codec_install.update(
+                {
+                    "processing": False,
+                    "progress": 100,
+                    "failed": True,
+                    "message": f'Unknown codec pack "{pack_name}"',
+                }
+            )
+            return
+
+        console = Console()
+        try:
+            self._codec_install.update(
+                {
+                    "progress": 15,
+                    "message": "Updating package lists...",
+                }
+            )
+            update = console.command(
+                "DEBIAN_FRONTEND=noninteractive apt-get update",
+                timeout=float(Audioplayer.APT_CODEC_TIMEOUT),
+            )
+            if update.get("returncode") != 0 or update.get("killed"):
+                raise CommandError(
+                    "apt-get update failed (killed=%s, rc=%s)"
+                    % (update.get("killed"), update.get("returncode"))
+                )
+
+            self._codec_install.update(
+                {
+                    "progress": 45,
+                    "message": f'Installing {pack["package"]}...',
+                }
+            )
+            install = console.command(
+                "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends %s"
+                % pack["package"],
+                timeout=float(Audioplayer.APT_CODEC_TIMEOUT),
+            )
+            if install.get("returncode") != 0 or install.get("killed"):
+                raise CommandError(
+                    "apt-get install failed (killed=%s, rc=%s)"
+                    % (install.get("killed"), install.get("returncode"))
+                )
+
+            self._codec_install.update(
+                {
+                    "processing": False,
+                    "progress": 100,
+                    "failed": False,
+                    "message": f'Codec pack "{pack["label"]}" installed',
+                }
+            )
+        except Exception as error:  # pylint: disable=broad-except
+            self.logger.exception('Codec pack "%s" install failed:', pack_name)
+            self._codec_install.update(
+                {
+                    "processing": False,
+                    "progress": 100,
+                    "failed": True,
+                    "message": str(error),
+                }
+            )
 
     @staticmethod
     def _is_filepath(resource):
